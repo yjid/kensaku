@@ -24,8 +24,8 @@ portable copy; Kensaku's in-app updater stays disabled.
 
 Settings, the index, OCR state, and downloaded models live in Scoop's persistent
 `data` directory and survive updates. `scoop uninstall kensaku` removes the app
-but keeps that data. To delete it too, quit Kensaku, disable **Start at sign-in**
-if enabled, and run:
+and its Start-at-sign-in entry but keeps that data. To delete the data too, quit
+Kensaku and run:
 
 ```powershell
 scoop uninstall -p kensaku
@@ -36,12 +36,18 @@ other Kensaku installs and is not removed by the package.
 
 ## Maintainers
 
-`kensaku.json` must match the version in `package.json`. CI runs
-`node tools/check-scoop-manifest.mjs` to validate its shape and architecture
-URLs, and the Windows job parses the `post_install` PowerShell hook.
+`kensaku.json` tracks the latest published stable release. It may intentionally
+lag `package.json` while a release is in progress, but it must never be newer.
+CI runs `node tools/check-scoop-manifest.mjs` to validate its shape and URLs
+against the manifest version, and the Windows job parses both PowerShell hooks.
 
-After promoting a stable release, configure this bucket and run Scoop's
-`checkver.ps1 kensaku -u`. Confirm that it updated the version, both portable
-ZIP URLs, and both hashes from `SHA256SUMS`, then run the local check and commit
-the manifest. Test install, update, uninstall, and purge on Windows before
-publishing the bucket update.
+After promoting a stable release, run Scoop's checker against the manifest path:
+
+```powershell
+& "$(scoop prefix scoop)\bin\checkver.ps1" bucket/kensaku.json -u
+```
+
+Confirm that it updated the version, both portable ZIP URLs, and both hashes
+from `SHA256SUMS`, then run the local check and commit the manifest. Test
+install, update, uninstall, and purge on Windows before publishing the bucket
+update.

@@ -8,7 +8,7 @@
     "Requires Microsoft WebView2 (preinstalled on current Windows 10/11).",
     "Quit Kensaku from the system tray before updating or uninstalling.",
     "Data is kept in '$persist_dir\\data'. 'scoop uninstall' preserves it; 'scoop uninstall -p' deletes it.",
-    "If Start at sign-in is enabled, disable it before uninstalling."
+    "Start at sign-in is rebound after updates; uninstall removes only this Scoop copy's entry."
   ],
   "architecture": {
     "64bit": {
@@ -27,13 +27,40 @@
   "persist": "data",
   "post_install": [
     "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'",
+    "$marker = Join-Path $persist_dir 'scoop-autostart'",
     "$entry = (Get-ItemProperty -Path $runKey -Name Kensaku -ErrorAction SilentlyContinue).Kensaku",
-    "if ($entry) {",
-    "  $exe = $entry.Trim().Trim('\"')",
-    "  $appRoot = Split-Path $original_dir",
-    "  if ($exe.StartsWith(\"$appRoot\\\", [StringComparison]::OrdinalIgnoreCase) -and $exe.EndsWith('\\kensaku.exe', [StringComparison]::OrdinalIgnoreCase)) {",
-    "    Set-ItemProperty -Path $runKey -Name Kensaku -Value \"`\"$dir\\kensaku.exe`\"\"",
-    "  }",
+    "$exe = if ($entry) { $entry.Trim().Trim('\"') } else { $null }",
+    "$appRoot = [System.IO.Path]::GetFullPath((Split-Path $original_dir)).TrimEnd('\\') + '\\'",
+    "$owned = $false",
+    "if ($exe -and [System.IO.Path]::IsPathRooted($exe)) {",
+    "  $resolvedExe = [System.IO.Path]::GetFullPath($exe)",
+    "  $owned = $resolvedExe.StartsWith($appRoot, [StringComparison]::OrdinalIgnoreCase) -and $resolvedExe.EndsWith('\\kensaku.exe', [StringComparison]::OrdinalIgnoreCase)",
+    "}",
+    "if ($owned) {",
+    "  Set-ItemProperty -Path $runKey -Name Kensaku -Value \"`\"$dir\\kensaku.exe`\"\"",
+    "  Set-Content -Path $marker -Value '1' -NoNewline -Encoding ascii",
+    "} elseif ((Test-Path $marker) -and (-not $entry)) {",
+    "  Set-ItemProperty -Path $runKey -Name Kensaku -Value \"`\"$dir\\kensaku.exe`\"\"",
+    "} else {",
+    "  Remove-Item $marker -Force -ErrorAction SilentlyContinue",
+    "}"
+  ],
+  "post_uninstall": [
+    "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'",
+    "$marker = Join-Path $persist_dir 'scoop-autostart'",
+    "$entry = (Get-ItemProperty -Path $runKey -Name Kensaku -ErrorAction SilentlyContinue).Kensaku",
+    "$exe = if ($entry) { $entry.Trim().Trim('\"') } else { $null }",
+    "$appRoot = [System.IO.Path]::GetFullPath((Split-Path $dir)).TrimEnd('\\') + '\\'",
+    "$owned = $false",
+    "if ($exe -and [System.IO.Path]::IsPathRooted($exe)) {",
+    "  $resolvedExe = [System.IO.Path]::GetFullPath($exe)",
+    "  $owned = $resolvedExe.StartsWith($appRoot, [StringComparison]::OrdinalIgnoreCase) -and $resolvedExe.EndsWith('\\kensaku.exe', [StringComparison]::OrdinalIgnoreCase)",
+    "}",
+    "if ($owned) {",
+    "  Set-Content -Path $marker -Value '1' -NoNewline -Encoding ascii -ErrorAction Stop",
+    "  Remove-ItemProperty -Path $runKey -Name Kensaku -ErrorAction SilentlyContinue",
+    "} else {",
+    "  Remove-Item $marker -Force -ErrorAction SilentlyContinue",
     "}"
   ],
   "checkver": {

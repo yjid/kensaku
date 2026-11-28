@@ -64,7 +64,8 @@ scoop install kensaku
   Scoop owns updates for this copy; the in-app updater stays disabled.
 - Settings, the index, OCR state, and models persist across updates.
   `scoop uninstall kensaku` keeps them; `scoop uninstall -p kensaku` deletes them.
-  Disable **Start at sign-in** before uninstalling.
+  The package rebinds **Start at sign-in** after updates and removes only this
+  Scoop copy's entry on uninstall.
 
 See [`bucket/README.md`](../bucket/README.md) for bucket maintainer details.
 
@@ -208,9 +209,9 @@ Settings → Apps → Installed apps → Kensaku → Uninstall. The NSIS uninsta
 removes `%APPDATA%\kensaku` as part of its cleanup. For the portable zip, delete
 the folder after quitting the app.
 
-For Scoop, quit Kensaku and disable **Start at sign-in**, then run
-`scoop uninstall kensaku`. This keeps the persisted index and settings. Add `-p`
-to delete them too.
+For Scoop, quit Kensaku, then run `scoop uninstall kensaku`. This removes the
+app and its Start-at-sign-in entry but keeps the persisted index and settings.
+Add `-p` to delete those too.
 
 ---
 

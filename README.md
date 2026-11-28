@@ -108,7 +108,8 @@ scoop install kensaku
 
 Scoop verifies the portable ZIP's SHA-256; `kensaku.exe` inside is Authenticode-signed.
 Scoop owns updates for this copy and preserves your settings and index across updates.
-Quit Kensaku from the system tray before updating or uninstalling.
+Quit Kensaku from the system tray before updating or uninstalling. The package
+removes only its own Start-at-sign-in entry on uninstall.
 
 **First run:** pick the folders to index, choose your exclusions, and pick launcher or desktop mode. Search works while the first scan runs.
 

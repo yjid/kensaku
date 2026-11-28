@@ -20,6 +20,18 @@ function readJson(path) {
   }
 }
 
+function semver(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(value || "");
+  return match ? match.slice(1).map(Number) : null;
+}
+
+function compareSemver(left, right) {
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return left[index] - right[index];
+  }
+  return 0;
+}
+
 const manifest = readJson("bucket/kensaku.json");
 const pkg = readJson("package.json");
 if (!manifest || !pkg) {
@@ -27,7 +39,9 @@ if (!manifest || !pkg) {
   process.exit(1);
 }
 
-const version = pkg.version;
+const version = manifest.version;
+const manifestSemver = semver(version);
+const packageSemver = semver(pkg.version);
 const architectures = { "64bit": "x64", arm64: "arm64" };
 const releaseBase = `https://github.com/yjid/kensaku/releases/download/v${version}`;
 const allowedKeys = new Set([
@@ -42,11 +56,16 @@ const allowedKeys = new Set([
   "shortcuts",
   "persist",
   "post_install",
+  "post_uninstall",
   "checkver",
   "autoupdate",
 ]);
 
-check(manifest.version === version, `version must match package.json (${version})`);
+check(manifestSemver !== null, "manifest version must use MAJOR.MINOR.PATCH format");
+check(packageSemver !== null, "package.json version must use MAJOR.MINOR.PATCH format");
+if (manifestSemver && packageSemver) {
+  check(compareSemver(manifestSemver, packageSemver) <= 0, `manifest version ${version} cannot be newer than package.json ${pkg.version}`);
+}
 check(manifest.$schema === "https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/schema.json", "unexpected Scoop schema URL");
 check(manifest.homepage === "https://github.com/yjid/kensaku", "unexpected homepage");
 check(manifest.license === "MIT", "license must be MIT");
@@ -61,6 +80,7 @@ check(!("hash" in manifest), "top-level hash conflicts with architecture-specifi
 check(!("installer" in manifest), "portable ZIP must be extracted directly, not installed");
 check(Array.isArray(manifest.notes) && manifest.notes.every((note) => typeof note === "string"), "notes must be an array of strings");
 check(Array.isArray(manifest.post_install) && manifest.post_install.every((line) => typeof line === "string"), "post_install must be an array of PowerShell lines");
+check(Array.isArray(manifest.post_uninstall) && manifest.post_uninstall.every((line) => typeof line === "string"), "post_uninstall must be an array of PowerShell lines");
 
 for (const key of Object.keys(manifest)) {
   check(allowedKeys.has(key), `unsupported top-level key: ${key}`);
@@ -97,7 +117,7 @@ if (sumsPath) {
     errors.push(`${sumsPath}: ${error.message}`);
   }
 
-  if (sums) {
+  if (sums !== undefined) {
     const hashes = new Map();
     for (const line of sums.split(/\r?\n/)) {
       const match = /^([a-f0-9]{64})\s+\*?\.\/(.+)$/.exec(line.trim());

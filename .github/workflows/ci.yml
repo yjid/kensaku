@@ -112,6 +112,7 @@ jobs:
           $scripts = @{
             "install.ps1" = Get-Content install.ps1 -Raw
             "bucket/kensaku.json post_install" = ($manifest.post_install -join "`r`n")
+            "bucket/kensaku.json post_uninstall" = ($manifest.post_uninstall -join "`r`n")
           }
           foreach ($name in $scripts.Keys) {
             $errors = $null
