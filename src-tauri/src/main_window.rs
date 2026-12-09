@@ -306,6 +306,10 @@ pub fn hide(app: &AppHandle) {
         let _ = window.hide();
         let _ = window.destroy();
     }
+    // A resumed setup wizard may have temporarily made the app regular. When
+    // it is hidden during the first scan, return to the configured mode.
+    let config = crate::config::KensakuConfig::load();
+    apply_app_mode(app, &config.app_mode, config.is_setup_complete);
     // WebKit/WebView helpers otherwise stay alive after the window is
     // destroyed, keeping tens to hundreds of MB resident. Kill them and trim
     // the allocator so the hidden app keeps only the Rust side.

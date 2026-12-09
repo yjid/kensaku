@@ -429,6 +429,9 @@ export function SetupModal({ onSetupCompleted }: { onSetupCompleted: () => void 
      launcher choice is not overridden here. */
   useEffect(() => {
     const win = getCurrentWindow();
+    // A resumed first scan can reopen the wizard after launcher startup, when
+    // macOS is still using the launcher's accessory activation policy.
+    invoke("apply_setup_window_mode").catch(() => undefined);
     win.setSkipTaskbar(false).catch(() => {});
     win.setAlwaysOnTop(false).catch(() => {});
     // A setup window that arrived frameless (created while launcher mode was

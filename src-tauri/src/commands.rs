@@ -1179,6 +1179,13 @@ pub async fn apply_window_mode(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn apply_setup_window_mode(app: AppHandle) -> Result<(), String> {
+    let config = KensakuConfig::load();
+    crate::main_window::apply_app_mode(&app, &config.app_mode, false);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn is_setup_complete() -> Result<bool, String> {
     Ok(KensakuConfig::is_setup_done())
 }
@@ -1189,11 +1196,12 @@ pub async fn is_setup_configured() -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub async fn run_setup_again() -> Result<(), String> {
+pub async fn run_setup_again(app: AppHandle) -> Result<(), String> {
     let mut config = KensakuConfig::load();
     config.is_setup_complete = false;
     config.first_scan_done = false;
     config.save()?;
+    crate::main_window::apply_app_mode(&app, &config.app_mode, false);
     Ok(())
 }
 

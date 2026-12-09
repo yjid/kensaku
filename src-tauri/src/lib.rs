@@ -523,6 +523,7 @@ pub fn run() {
             commands::save_config,
             commands::is_setup_complete,
             commands::apply_window_mode,
+            commands::apply_setup_window_mode,
             commands::is_setup_configured,
             commands::run_setup_again,
             commands::cancel_setup_scan,
