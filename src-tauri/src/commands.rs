@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 static CURRENT_SEARCH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1169,20 +1169,27 @@ pub async fn save_config(
 /// time) and calls this when the wizard closes, so the chosen mode only takes
 /// effect once setup stops owning the window.
 #[tauri::command]
-pub async fn apply_window_mode(app: AppHandle) -> Result<(), String> {
-    let config = KensakuConfig::load();
-    crate::main_window::apply_app_mode(&app, &config.app_mode, config.is_setup_complete);
-    if let Some(window) = app.get_webview_window(crate::main_window::LABEL) {
-        crate::main_window::apply_mode(&window, &config.app_mode);
+pub fn apply_window_mode(window: WebviewWindow) {
+    if !window.is_visible().unwrap_or(false) {
+        return;
     }
-    Ok(())
+    let config = KensakuConfig::load();
+    crate::main_window::apply_app_mode(
+        window.app_handle(),
+        &config.app_mode,
+        config.is_setup_complete,
+    );
+    crate::main_window::apply_mode(&window, &config.app_mode);
 }
 
+// Keep this command synchronous: the window check and activation policy
+// change run together on the same thread as native window hiding.
 #[tauri::command]
-pub async fn apply_setup_window_mode(app: AppHandle) -> Result<(), String> {
-    let config = KensakuConfig::load();
-    crate::main_window::apply_app_mode(&app, &config.app_mode, false);
-    Ok(())
+pub fn apply_setup_window_mode(window: WebviewWindow) {
+    if window.is_visible().unwrap_or(false) {
+        let config = KensakuConfig::load();
+        crate::main_window::apply_app_mode(window.app_handle(), &config.app_mode, false);
+    }
 }
 
 #[tauri::command]
@@ -1196,12 +1203,15 @@ pub async fn is_setup_configured() -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub async fn run_setup_again(app: AppHandle) -> Result<(), String> {
+pub fn run_setup_again(window: WebviewWindow) -> Result<(), String> {
+    if !window.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
     let mut config = KensakuConfig::load();
     config.is_setup_complete = false;
     config.first_scan_done = false;
     config.save()?;
-    crate::main_window::apply_app_mode(&app, &config.app_mode, false);
+    crate::main_window::apply_app_mode(window.app_handle(), &config.app_mode, false);
     Ok(())
 }
 
