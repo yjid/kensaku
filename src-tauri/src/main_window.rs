@@ -102,6 +102,28 @@ fn present(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
+fn launcher_mode(app_mode: &str, setup_complete: bool) -> bool {
+    setup_complete && app_mode != "app"
+}
+
+/// On macOS Dock visibility belongs to the application, not its window.
+/// Apply this even when the launcher starts without creating a window.
+pub fn apply_app_mode(app: &AppHandle, app_mode: &str, setup_complete: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let policy = if launcher_mode(app_mode, setup_complete) {
+            tauri::ActivationPolicy::Accessory
+        } else {
+            tauri::ActivationPolicy::Regular
+        };
+        if let Err(error) = app.set_activation_policy(policy) {
+            eprintln!("[Kensaku] Could not update macOS activation policy: {error}");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, app_mode, setup_complete);
+}
+
 fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     // In "app" mode the window is a normal application window: decorated,
     // opaque, in the dock/taskbar, and not pinned above other windows. In
@@ -117,7 +139,7 @@ fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     // choice is applied when the wizard closes (`apply_window_mode`).
     let config = crate::config::KensakuConfig::load();
     let in_setup = !config.is_setup_complete;
-    let launcher = !in_setup && config.app_mode != "app";
+    let launcher = launcher_mode(&config.app_mode, !in_setup);
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
         .title("Kensaku")
         .inner_size(920.0, 640.0)
@@ -175,7 +197,7 @@ pub fn apply_mode(window: &WebviewWindow, app_mode: &str) {
     // for the first scan to finish, and the wizard closes before that, so the
     // user's chosen mode would be ignored until the next launch.
     let setup_complete = crate::config::KensakuConfig::load().is_setup_complete;
-    let launcher = app_mode != "app" && setup_complete;
+    let launcher = launcher_mode(app_mode, setup_complete);
     let _ = window.set_decorations(!launcher);
     let _ = window.set_skip_taskbar(launcher);
     let _ = window.set_always_on_top(launcher);
@@ -284,6 +306,10 @@ pub fn hide(app: &AppHandle) {
         let _ = window.hide();
         let _ = window.destroy();
     }
+    // A resumed setup wizard may have temporarily made the app regular. When
+    // it is hidden during the first scan, return to the configured mode.
+    let config = crate::config::KensakuConfig::load();
+    apply_app_mode(app, &config.app_mode, config.is_setup_complete);
     // WebKit/WebView helpers otherwise stay alive after the window is
     // destroyed, keeping tens to hundreds of MB resident. Kill them and trim
     // the allocator so the hidden app keeps only the Rust side.
@@ -317,6 +343,14 @@ pub fn release_free_memory() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_mode_only_hides_the_dock_after_setup() {
+        assert!(launcher_mode("launcher", true));
+        assert!(!launcher_mode("launcher", false));
+        assert!(!launcher_mode("app", true));
+        assert!(!launcher_mode("app", false));
+    }
 
     #[test]
     fn webview_busy_is_recognised_in_the_tauri_error_text() {
