@@ -13,6 +13,12 @@ versioning: [SemVer](https://semver.org/).
   x64 and ARM64, verifies the release ZIP's SHA-256, and preserves Kensaku's
   settings and index across `scoop update`.
 
+### Fixed
+- **Launcher mode stays out of the macOS Dock** while indexing in the background;
+  the setup wizard and desktop app mode remain visible in the Dock.
+- **Clicking the macOS Dock icon reopens the window** after it was closed to
+  the background.
+
 ## [1.0.20] — 2026-11-25
 
 ### Added

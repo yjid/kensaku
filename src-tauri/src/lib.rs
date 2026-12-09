@@ -554,6 +554,7 @@ pub fn run() {
             models::delete_models,
         ])
         .setup(move |app| {
+            main_window::apply_app_mode(app.handle(), &config.app_mode, config.is_setup_complete);
             // Watch for a second launch (`--toggle`, or a plain Start-menu
             // click that must reopen the hidden window). It drops a request
             // file; a plain launch shows, `--toggle` toggles. Cheap: one small
@@ -677,6 +678,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running Kensaku application")
         .run(|_app, event| {
+            // Clicking the Dock icon after closing the window must recreate it:
+            // close-to-background destroys the webview but keeps the app alive.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = &event
+            {
+                main_window::show(_app);
+            }
             // Destroying the search window (hide) must not end the app. The
             // indexer, watcher and tray keep running. Only the tray's Quit
             // (app.exit) ends it, and that call is not prevented here.

@@ -1150,6 +1150,7 @@ pub async fn save_config(
     // Apply window-mode changes to the live window, then re-register the
     // global shortcut so a newly chosen key works without a restart. App mode
     // has no summon shortcut: the window is already in the taskbar.
+    crate::main_window::apply_app_mode(&app, &config.app_mode, config.is_setup_complete);
     if let Some(window) = app.get_webview_window(crate::main_window::LABEL) {
         crate::main_window::apply_mode(&window, &config.app_mode);
     }
@@ -1170,6 +1171,7 @@ pub async fn save_config(
 #[tauri::command]
 pub async fn apply_window_mode(app: AppHandle) -> Result<(), String> {
     let config = KensakuConfig::load();
+    crate::main_window::apply_app_mode(&app, &config.app_mode, config.is_setup_complete);
     if let Some(window) = app.get_webview_window(crate::main_window::LABEL) {
         crate::main_window::apply_mode(&window, &config.app_mode);
     }
