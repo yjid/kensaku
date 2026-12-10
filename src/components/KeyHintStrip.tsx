@@ -81,7 +81,7 @@ export const KeyHintStrip: React.FC<{
   const { text, busy } = statusText(status, t);
   const percent = update?.percent ?? 0;
   return (
-    <div className="relative z-10 flex h-7 shrink-0 items-center justify-between gap-4 px-3.5 text-[11px] text-subtle">
+    <div className="relative z-10 flex h-8 shrink-0 items-center justify-between gap-4 px-4 text-[11px] text-subtle">
       <span className="flex min-w-0 items-center gap-2">
         {text && (
           <>
@@ -94,7 +94,7 @@ export const KeyHintStrip: React.FC<{
             type="button"
             onClick={onDoctor}
             title={issues ? t("health.issue", { count: issues }) : t("health.ok")}
-            className={`flex items-center gap-1 rounded-full px-1.5 py-0.5 transition-colors hover:bg-surface-2 ${issues ? "text-warning" : "text-subtle"}`}
+            className={`flex items-center gap-1 rounded-full px-2 py-1 transition-colors hover:bg-accent-soft active:bg-ink-soft ${issues ? "text-warning" : "text-subtle"}`}
           >
             <Stethoscope className="h-3.5 w-3.5" />
             {issues > 0 && <span className="t-meta">{t("health.issuesShort", { count: issues })}</span>}
@@ -107,7 +107,7 @@ export const KeyHintStrip: React.FC<{
             disabled={update.phase === "restarting"}
             title={updateTitle(update, tUpdate)}
             aria-label={updateTitle(update, tUpdate)}
-            className={`flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 transition-colors enabled:hover:bg-surface-2 disabled:cursor-default ${updateTone(update)}`}
+            className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-1 transition-colors enabled:hover:bg-accent-soft enabled:active:bg-ink-soft disabled:cursor-default ${updateTone(update)}`}
           >
             {updateIcon(update)}
             <span
@@ -132,7 +132,7 @@ export const KeyHintStrip: React.FC<{
       </span>
       <span className="hidden items-center gap-4 sm:flex">
         {HINTS.map((h) => (
-          <span key={h.labelKey} className="flex items-center gap-1.5">
+          <span key={h.labelKey} className="flex items-center gap-2">
             <span className="kbd">{h.keys}</span>
             <span>{t(h.labelKey)}</span>
           </span>
