@@ -6,7 +6,7 @@ The installer reads `latest.json`, downloads the right asset, verifies its
 SHA-256 against `SHA256SUMS`, and installs into your user account. No admin
 prompt is required by default.
 
-The installer scripts ship with **1.0.19**. On 1.0.18 or older, use the manual
+The installer scripts ship with **1.0.20**. On 1.0.19 or older, use the manual
 bundles in this page.
 
 ### Linux
@@ -49,11 +49,31 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/yjid/kensaku/relea
   `-Silent`; `/UPDATE` preserves `%APPDATA%\kensaku` and the index.
 - Later releases update in-app; no installer is needed.
 
+#### Scoop (portable)
+
+With [Scoop](https://scoop.sh) already installed:
+
+```powershell
+scoop bucket add kensaku https://github.com/yjid/kensaku.git
+scoop install kensaku
+```
+
+- Installs the x64 or ARM64 portable ZIP with no admin rights. Scoop verifies its
+  SHA-256 before extraction; `kensaku.exe` inside is Authenticode-signed.
+- Update with `scoop update kensaku` after quitting Kensaku from the system tray.
+  Scoop owns updates for this copy; the in-app updater stays disabled.
+- Settings, the index, OCR state, and models persist across updates.
+  `scoop uninstall kensaku` keeps them; `scoop uninstall -p kensaku` deletes them.
+  The package rebinds **Start at sign-in** after updates and removes only this
+  Scoop copy's entry on uninstall.
+
+See [`bucket/README.md`](../bucket/README.md) for bucket maintainer details.
+
 ### Installer options
 
 ```bash
 # Linux / macOS
-sh install.sh --version 1.0.19
+sh install.sh --version 1.0.20
 sh install.sh --system
 sh install.sh --prefix "$HOME/Apps"
 sh install.sh --dry-run
@@ -63,7 +83,7 @@ sh install.sh --allow-unsigned     # macOS only
 
 ```powershell
 # Windows
-.\install.ps1 -Version 1.0.19
+.\install.ps1 -Version 1.0.20
 .\install.ps1 -Silent
 .\install.ps1 -DryRun
 .\install.ps1 -VerifyOnly
@@ -146,6 +166,8 @@ Every release still ships `SHA256SUMS`; verify any platform with
 - **MSI / portable zip:** install the new MSI or unpack the new portable zip.
   The in-app updater deliberately refuses these installs so it cannot create a
   second copy.
+- **Scoop:** run `scoop update kensaku` after quitting Kensaku from the system
+  tray. Scoop preserves the portable `data` directory across updates.
 - **winget, Homebrew, Flatpak, AUR:** not published yet. Use the one-line
   installer or a manual bundle for now.
 
@@ -186,6 +208,10 @@ Drag `kensaku.app` from `~/Applications` (or `/Applications`) to the Bin. Remove
 Settings → Apps → Installed apps → Kensaku → Uninstall. The NSIS uninstaller
 removes `%APPDATA%\kensaku` as part of its cleanup. For the portable zip, delete
 the folder after quitting the app.
+
+For Scoop, quit Kensaku, then run `scoop uninstall kensaku`. This removes the
+app and its Start-at-sign-in entry but keeps the persisted index and settings.
+Add `-p` to delete those too.
 
 ---
 

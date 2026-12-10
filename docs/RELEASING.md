@@ -133,11 +133,37 @@ The version must match the tag, and the platform keys must include
 `windows-x86_64`, `darwin-aarch64`, and `linux-x86_64` (plus the ARM64 variants
 when built). Each pointed-to asset and its `.sig` must be on the release.
 
-Then publish the draft (or edit the notes first):
+### Canary first: publish as a pre-release
+
+The updater reads `releases/latest/download/latest.json`, and `/releases/latest`
+never returns a pre-release. Publishing the draft **as a pre-release** keeps it
+invisible to every installed copy while you check it:
 
 ```bash
-gh release edit vX.Y.Z --draft=false --latest
+gh release edit vX.Y.Z --draft=false --prerelease
 ```
+
+Leaving out `--latest` is not enough: GitHub can still make a normal release the
+latest one, which puts it in `/releases/latest` immediately.
+
+Install that build from the pre-release page on two or three machines (one per
+OS you ship) and confirm:
+
+- the app starts and loads the existing index;
+- a crawl finishes and idle memory settles;
+- Settings → About shows the version and the What's New card;
+- with automatic updates on, the next launch shows the update indicator and
+  restarts only when the window is hidden or unfocused.
+
+Promote only after that passes:
+
+```bash
+gh release edit vX.Y.Z --prerelease=false --latest
+```
+
+The failed-install guard in 1.0.20+ catches an install that silently did not
+take, but it cannot catch a build that crashes before any app code runs. That is
+what this step is for.
 
 If the workflow could not create the draft, the manual fallback is:
 
@@ -149,6 +175,32 @@ find /tmp/kensaku-release -type f -exec sha256sum {} + > /tmp/kensaku-release/SH
 gh release create vX.Y.Z --title "Kensaku vX.Y.Z" --notes-file /tmp/release-notes.md \
   $(find /tmp/kensaku-release -type f)
 ```
+
+### Scoop manifest
+
+[`bucket/kensaku.json`](../bucket/kensaku.json) packages the Windows portable
+ZIPs containing the signed executable. After promoting the stable release, run
+Scoop's checker against the manifest path:
+
+```powershell
+& "$(scoop prefix scoop)\bin\checkver.ps1" bucket/kensaku.json -u
+```
+
+Confirm that it updated the version, both architecture URLs, and both hashes
+from `SHA256SUMS`.
+
+Download the release checksums and validate the result before committing:
+
+```bash
+gh release download vX.Y.Z -p SHA256SUMS -D /tmp/kensaku-release
+node tools/check-scoop-manifest.mjs /tmp/kensaku-release/SHA256SUMS
+git diff bucket/kensaku.json
+```
+
+On Windows, test install, update, normal uninstall, and purge uninstall. Verify
+that the index survives an update, **Start at sign-in** points to the new version,
+and uninstall removes only this Scoop copy's entry. Commit the manifest update
+with the release follow-up.
 
 ## 4. Verify
 
