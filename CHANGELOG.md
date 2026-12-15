@@ -20,6 +20,10 @@ versioning: [SemVer](https://semver.org/).
   user, so changes elsewhere under the same root went unnoticed until a manual
   re-index. That directory is now skipped with a log line and the rest of the
   tree is still watched.
+- **Launcher mode stays out of the macOS Dock** while indexing in the background;
+  the setup wizard and desktop app mode remain visible in the Dock.
+- **Clicking the macOS Dock icon reopens the window** after it was closed to
+  the background.
 
 ## [1.0.20] — 2026-11-25
 
