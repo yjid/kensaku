@@ -14,6 +14,12 @@ versioning: [SemVer](https://semver.org/).
   settings and index across `scoop update`.
 
 ### Fixed
+- **One unreadable folder no longer stops live updates for the folders after
+  it** (#265). On Linux the watcher stopped registering directories at the
+  first one it could not open, such as a Docker bind mount owned by another
+  user, so changes elsewhere under the same root went unnoticed until a manual
+  re-index. That directory is now skipped with a log line and the rest of the
+  tree is still watched.
 - **Launcher mode stays out of the macOS Dock** while indexing in the background;
   the setup wizard and desktop app mode remain visible in the Dock.
 - **Clicking the macOS Dock icon reopens the window** after it was closed to
