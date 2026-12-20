@@ -1,10 +1,10 @@
 pub mod fuzzy;
 
 use crate::embed::{ExactScanner, ModelRegistry, UnitStore};
-use crate::indexer::content::{ContentFilters, ContentIndex, FieldKind};
+use crate::indexer::content::{ContentFilters, ContentGroup, ContentIndex, FieldKind};
 use crate::indexer::metadata::MetadataStore;
 use crate::indexer::walker::FileEntry;
-use crate::query::ast::{ActiveFilterDto, Filter, Mode, TermField};
+use crate::query::ast::{ActiveFilterDto, Filter, Mode, Term, TermField};
 use crate::query::parse_query;
 use crate::search::fuzzy::FuzzySearcher;
 use serde::{Deserialize, Serialize};
@@ -894,6 +894,16 @@ impl SearchDispatcher {
         // Pre-compile filters once per query (lowercase strings, intern extensions)
         let compiled_filters: Vec<CompiledFilter> =
             parsed.filters.iter().map(CompiledFilter::from).collect();
+        // `path:` terms must constrain every tier, not just fuzzy filename
+        // matching: a BM25 content hit outside the requested path would
+        // otherwise be merged because fusion only checks candidate membership.
+        let path_constraints: Vec<String> = parsed
+            .terms
+            .iter()
+            .filter(|t| !t.is_regex && matches!(t.field, TermField::Path))
+            .map(|t| t.text.to_lowercase())
+            .filter(|t| !t.trim().is_empty())
+            .collect();
         // Positive ext/size clauses can safely narrow the Tantivy query; the
         // normal metadata filter still runs afterwards.
         let pushdown_filters = content_pushdown(&parsed.filters);
@@ -938,14 +948,18 @@ impl SearchDispatcher {
                 .filter(|&idx| {
                     if let Some(entry) = entries.get(idx) {
                         matches_all_compiled_filters(&compiled_filters, entry)
+                            && entry_matches_path_constraints(entry, &path_constraints)
                     } else {
                         false
                     }
                 })
                 .collect()
-        } else if !parsed.filters.is_empty() {
+        } else if !compiled_filters.is_empty() || !path_constraints.is_empty() {
             (0..entries.len())
-                .filter(|&idx| matches_all_compiled_filters(&compiled_filters, &entries[idx]))
+                .filter(|&idx| {
+                    matches_all_compiled_filters(&compiled_filters, &entries[idx])
+                        && entry_matches_path_constraints(&entries[idx], &path_constraints)
+                })
                 .collect()
         } else {
             (0..entries.len()).collect()
@@ -955,7 +969,7 @@ impl SearchDispatcher {
         // so that field-scoped terms only search their target field. Regex terms
         // (`re:`) never enter the fuzzy/BM25 text tiers.
         let mut fuzzy_terms: Vec<&str> = Vec::new(); // Any, Name, Path → fuzzy (filename + path)
-        let mut bm25_groups: Vec<(FieldKind, &str)> = Vec::new();
+        let mut bm25_groups: Vec<ContentGroup<'_>> = Vec::new();
         let mut regex_patterns: Vec<&str> = Vec::new();
         let has_near = !parsed.proximity.is_empty();
 
@@ -979,26 +993,70 @@ impl SearchDispatcher {
                 // Terms are sanitized by that rewrite.
                 let expr = format!(
                     "{} near[{}] {}",
-                    parsed.terms[*i].text, distance, parsed.terms[*j].text
+                    proximity_operand(&parsed.terms[*i]),
+                    distance,
+                    proximity_operand(&parsed.terms[*j])
                 );
                 proximity_phrase_strings.push(expr);
             }
             for expr in &proximity_phrase_strings {
-                bm25_groups.push((FieldKind::Any, expr.as_str()));
+                bm25_groups.push(ContentGroup {
+                    kind: FieldKind::Any,
+                    text: expr.as_str(),
+                    phrase: false,
+                });
             }
             for (idx, t) in parsed.terms.iter().enumerate() {
-                if t.is_regex || involved.contains(&idx) {
+                if t.is_regex {
+                    continue;
+                }
+                let phrase = t.phrase || is_hyphenated_identifier(&t.text);
+                if involved.contains(&idx) {
+                    // A quoted or hyphenated term next to near[n] keeps its
+                    // own strict adjacency as well as the proximity pair.
+                    if phrase {
+                        match t.field {
+                            TermField::Any => bm25_groups.push(ContentGroup {
+                                kind: FieldKind::Any,
+                                text: t.text.as_str(),
+                                phrase: true,
+                            }),
+                            TermField::Name => bm25_groups.push(ContentGroup {
+                                kind: FieldKind::Name,
+                                text: t.text.as_str(),
+                                phrase: true,
+                            }),
+                            TermField::Content => bm25_groups.push(ContentGroup {
+                                kind: FieldKind::Content,
+                                text: t.text.as_str(),
+                                phrase: true,
+                            }),
+                            TermField::Path => {}
+                        }
+                    }
                     continue;
                 }
                 match t.field {
                     TermField::Any => {
-                        bm25_groups.push((FieldKind::Any, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Any,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Name => {
-                        bm25_groups.push((FieldKind::Name, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Name,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Content => {
-                        bm25_groups.push((FieldKind::Content, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Content,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Path => {}
                 }
@@ -1008,17 +1066,30 @@ impl SearchDispatcher {
                 if t.is_regex {
                     continue;
                 }
+                let phrase = t.phrase || is_hyphenated_identifier(&t.text);
                 match t.field {
                     TermField::Any => {
                         fuzzy_terms.push(&t.text);
-                        bm25_groups.push((FieldKind::Any, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Any,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Name => {
                         fuzzy_terms.push(&t.text);
-                        bm25_groups.push((FieldKind::Name, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Name,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Content => {
-                        bm25_groups.push((FieldKind::Content, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Content,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Path => {
                         fuzzy_terms.push(&t.text);
@@ -1029,7 +1100,7 @@ impl SearchDispatcher {
         let fuzzy_text = fuzzy_terms.join(" ");
         let bm25_text: String = bm25_groups
             .iter()
-            .map(|(_, text)| *text)
+            .map(|group| group.text)
             .collect::<Vec<_>>()
             .join(" ");
         let search_text = if fuzzy_text.is_empty() {
@@ -1038,6 +1109,33 @@ impl SearchDispatcher {
             fuzzy_text.as_str()
         };
         let search_text_lower = search_text.to_lowercase();
+        // Quoted phrases and hyphenated identifiers require exact token
+        // adjacency. The phrase-aware BM25 content tier enforces that for
+        // content; metadata-only entries (directories, names-only files,
+        // cloud placeholders) and path: terms still need a strict metadata
+        // matcher. Looser content-like tiers (semantic, visual, folded) are
+        // skipped for these queries rather than admitting near matches.
+        let has_phrase_terms = parsed
+            .terms
+            .iter()
+            .any(|term| !term.is_regex && (term.phrase || is_hyphenated_identifier(&term.text)));
+        // Admit metadata-only entries only when every query term can be
+        // checked against metadata. Content terms need the content index, and
+        // proximity/regex operators need their own matchers, so their entries
+        // must not enter through the metadata tier.
+        let metadata_query_terms = if has_phrase_terms
+            && !has_near
+            && regex_patterns.is_empty()
+            && parsed
+                .terms
+                .iter()
+                .filter(|term| !term.is_regex)
+                .all(|term| !matches!(term.field, TermField::Content))
+        {
+            build_strict_metadata_terms(&parsed.terms)
+        } else {
+            Vec::new()
+        };
 
         // Membership checks are free when the candidate list is the whole
         // corpus (the common unfiltered query).
@@ -1049,13 +1147,15 @@ impl SearchDispatcher {
             && unit_store.is_some()
             && !search_text.is_empty()
             && !has_near
+            && !has_phrase_terms
             && ModelRegistry::global().is_enabled();
         // No encoder means the visual tier never runs; building the id map for it
         // would cost O(corpus) on every text query for nothing.
         let wants_visual = crate::embed::visual::visual_available()
             && visual_store.is_some()
             && !search_text.is_empty()
-            && !has_near;
+            && !has_near
+            && !has_phrase_terms;
         let (node_to_idx, allowed_node_ids): (HashMap<u64, usize>, Option<HashSet<u64>>) =
             if wants_semantic || wants_visual {
                 let mut map = HashMap::new();
@@ -1124,8 +1224,25 @@ impl SearchDispatcher {
         }
 
         // 3. Tier 1: Fuzzy filename search (< 5ms)
+        // For strict phrase/identifier queries keep metadata-only exact names
+        // and paths (directories, names-only files, path: terms) via a strict
+        // token-sequence matcher, rejecting fuzzy gap matches.
         let mut fuzzy_ranks: HashMap<usize, usize> = HashMap::new();
-        if !fuzzy_text.is_empty() {
+        if !metadata_query_terms.is_empty() {
+            for (rank, orig_idx) in candidate_indices
+                .iter()
+                .copied()
+                .filter(|idx| {
+                    entries.get(*idx).is_some_and(|entry| {
+                        entry_matches_strict_metadata(entry, &metadata_query_terms)
+                    })
+                })
+                .take(limit * 3)
+                .enumerate()
+            {
+                fuzzy_ranks.insert(orig_idx, rank + 1);
+            }
+        } else if !has_phrase_terms && !fuzzy_text.is_empty() {
             let mut fuzzy_searcher = FuzzySearcher::new();
             // Search across candidate entries by index (no clone needed)
             let fuzzy_matches =
@@ -1149,7 +1266,7 @@ impl SearchDispatcher {
         if (!bm25_groups.is_empty() || !regex_patterns.is_empty())
             && let Some(c_index) = content_index
         {
-            let outcome = c_index.search_groups_filtered(
+            let outcome = c_index.search_groups_filtered_query(
                 &bm25_groups,
                 &regex_patterns,
                 limit * 3,
@@ -1184,6 +1301,7 @@ impl SearchDispatcher {
             && model.is_enabled()
             && !search_text.is_empty()
             && !has_near
+            && !has_phrase_terms
             && semantic_query_usable
             && let Some(store) = unit_store
             && !store.is_empty()
@@ -1227,6 +1345,7 @@ impl SearchDispatcher {
         let mut visual_ranks: HashMap<PathBuf, (usize, f32)> = HashMap::new();
         if !search_text.is_empty()
             && !has_near
+            && !has_phrase_terms
             && let Some(v_store) = visual_store
             && !v_store.is_empty()
             && let Some(encoder) = crate::embed::visual::active_encoder()
@@ -1445,10 +1564,12 @@ impl SearchDispatcher {
             // Tier 4: folded trigrams, only when the exact/fuzzy/semantic
             // tiers left a shortfall. The lower weight keeps these after
             // exact hits, and raw-text verification has already rejected
-            // broad n-gram noise.
+            // broad n-gram noise. Quoted phrases and hyphenated identifiers
+            // require exact adjacency, so they never enter this tier.
             if candidates.len() < limit
                 && !search_text.is_empty()
                 && !has_near
+                && !has_phrase_terms
                 && let Some(c_index) = content_index
             {
                 let w_folded = w_bm25 * 0.55;
@@ -1752,6 +1873,95 @@ impl CandidateSet {
 
 /// True when the query can use the directory trie (`in:` or a leading
 /// directory-like token). Other queries skip the path-index build entirely.
+/// True when a query token looks like a hyphenated identifier such as
+/// `301-785-402-0` rather than a negated word (`-draft` is lexed separately).
+///
+/// Query sanitization turns `-` into a space, so without this the pieces become
+/// independent AND terms and match unrelated documents. Marking the group as a
+/// phrase keeps the tokens adjacent and in order.
+
+/// One operand of a `near[n]` proximity expression.
+///
+/// A quoted phrase or hyphenated identifier is emitted as a quoted unit so the
+/// content-index rewrite keeps its tokens adjacent inside the combined slop
+/// phrase: `"alpha beta" near[3] gamma` becomes `"alpha beta gamma"~3` instead
+/// of `alpha "beta gamma"~3`, which would let the two `beta` occurrences differ.
+fn proximity_operand(term: &Term) -> String {
+    if term.phrase || is_hyphenated_identifier(&term.text) {
+        format!("\"{}\"", term.text.trim())
+    } else {
+        term.text.clone()
+    }
+}
+fn is_hyphenated_identifier(text: &str) -> bool {
+    let mut prev_alnum = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '-' && prev_alnum && chars.peek().is_some_and(|&next| next.is_alphanumeric()) {
+            return true;
+        }
+        prev_alnum = ch.is_alphanumeric();
+    }
+    false
+}
+
+/// Strict metadata token sequence for a quoted or hyphenated query term.
+struct StrictMetadataTerm {
+    field: TermField,
+    tokens: Vec<String>,
+}
+
+fn kensaku_tokens(text: &str) -> Vec<String> {
+    let mut analyzer = crate::indexer::tokenizer::kensaku_analyzer();
+    let mut stream = analyzer.token_stream(text);
+    let mut tokens = Vec::new();
+    while stream.advance() {
+        tokens.push(stream.token().text.clone());
+    }
+    tokens
+}
+
+fn build_strict_metadata_terms(terms: &[Term]) -> Vec<StrictMetadataTerm> {
+    terms
+        .iter()
+        .filter(|term| !term.is_regex)
+        .map(|term| StrictMetadataTerm {
+            field: term.field.clone(),
+            tokens: kensaku_tokens(&term.text),
+        })
+        .filter(|term| !term.tokens.is_empty())
+        .collect()
+}
+
+fn contains_token_sequence(haystack: &[String], needle: &[String]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Whether an entry's metadata name/path satisfies every strict phrase or
+/// hyphenated-identifier term. Content matches are handled by BM25.
+fn entry_matches_strict_metadata(entry: &FileEntry, terms: &[StrictMetadataTerm]) -> bool {
+    terms.iter().all(|term| match term.field {
+        TermField::Content => false,
+        TermField::Name => contains_token_sequence(&kensaku_tokens(&entry.name), &term.tokens),
+        TermField::Any => {
+            contains_token_sequence(&kensaku_tokens(&entry.name), &term.tokens)
+                || contains_token_sequence(
+                    &kensaku_tokens(&entry.path.to_string_lossy()),
+                    &term.tokens,
+                )
+        }
+        TermField::Path => {
+            contains_token_sequence(&kensaku_tokens(&entry.path.to_string_lossy()), &term.tokens)
+        }
+    })
+}
+
+/// True when the query can use the directory trie (`in:` or a leading
+/// directory-like token). Other queries skip the path-index build entirely.
 fn query_needs_trie(query: &str) -> bool {
     let lowered = query.to_ascii_lowercase();
     if lowered.contains("in:") {
@@ -1776,7 +1986,7 @@ fn exhaustive_results(
     metadata: &MetadataStore,
     candidate_set: &CandidateSet,
     candidate_indices: &[usize],
-    groups: &[(FieldKind, &str)],
+    groups: &[ContentGroup<'_>],
     regex_patterns: &[&str],
     cap: usize,
     hints: &mut Vec<String>,
@@ -1813,7 +2023,7 @@ fn exhaustive_results(
             }
         }
     } else if let Some(c_index) = content_index {
-        let outcome = c_index.search_groups_with_regex(groups, regex_patterns, cap, None);
+        let outcome = c_index.search_groups_with_regex_query(groups, regex_patterns, cap, None);
         hints.extend(outcome.hints);
         for cm in outcome.matches {
             if !after_keyset(&cm.path) {
@@ -1878,6 +2088,15 @@ fn content_pushdown(filters: &[Filter]) -> ContentFilters {
         }
     }
     pushdown
+}
+
+
+fn entry_matches_path_constraints(entry: &FileEntry, constraints: &[String]) -> bool {
+    if constraints.is_empty() {
+        return true;
+    }
+    let path = entry.path.to_string_lossy().to_lowercase();
+    constraints.iter().all(|c| path.contains(c.as_str()))
 }
 
 fn matches_all_compiled_filters(filters: &[CompiledFilter], entry: &FileEntry) -> bool {
@@ -2478,6 +2697,391 @@ mod tests {
     }
 
     #[test]
+    fn quoted_phrase_requires_adjacent_ordered_tokens() {
+        let temp = temp_index("quoted-phrase");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/phrase/match.txt",
+                "match.txt",
+                "Engine test data sheet and preservation tag approved",
+            ),
+            (
+                "/tmp/kensaku/phrase/reordered.txt",
+                "reordered.txt",
+                "preservation tag and engine test data sheet approved",
+            ),
+            (
+                "/tmp/kensaku/phrase/scattered.txt",
+                "scattered.txt",
+                "Engine test data sheet; unrelated notes; preservation tag",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .expect("add phrase fixture");
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "\"Engine test data sheet and preservation tag\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/tmp/kensaku/phrase/match.txt"]);
+        assert_eq!(response.results[0].match_type, MatchType::Content);
+    }
+
+    #[test]
+    fn hyphenated_part_numbers_match_as_one_identifier() {
+        let temp = temp_index("part-number");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/parts/part-a.txt",
+                "part-a.txt",
+                "Approved part 301-785-402-0 for service.",
+            ),
+            (
+                "/tmp/kensaku/parts/part-b.txt",
+                "part-b.txt",
+                "301 is length; 785 is width; 402 is model; 0 is revision.",
+            ),
+            (
+                "/tmp/kensaku/parts/part-c.txt",
+                "part-c.txt",
+                "Approved part 301-785-402-8 for service.",
+            ),
+            (
+                "/tmp/kensaku/parts/301-785-402-00.txt",
+                "301-785-402-00.txt",
+                "Unrelated filename-only near match.",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .expect("add part fixture");
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        for query in ["301-785-402-0", "\"301-785-402-0\""] {
+            let response = SearchDispatcher::search_response_fast(
+                query,
+                &metadata,
+                &temp.index,
+                None,
+                false,
+                10,
+                0,
+            );
+            let paths: Vec<&str> = response
+                .results
+                .iter()
+                .map(|result| result.path.as_str())
+                .collect();
+            assert_eq!(
+                paths,
+                vec!["/tmp/kensaku/parts/part-a.txt"],
+                "query {query} must only match the complete identifier"
+            );
+            assert_eq!(response.results[0].match_type, MatchType::Content);
+        }
+
+        let quoted = SearchDispatcher::search_response_fast(
+            "\"301-785-402-8\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert_eq!(quoted.results.len(), 1);
+        assert_eq!(quoted.results[0].path, "/tmp/kensaku/parts/part-c.txt");
+        assert_eq!(quoted.results[0].match_type, MatchType::Content);
+
+        // An absent part number must not surface documents containing its
+        // numeric segments separately through the fuzzy/folded tier.
+        let absent = SearchDispatcher::search_response_fast(
+            "\"301-785-402-9\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(absent.results.is_empty());
+    }
+
+    #[test]
+    fn strict_phrase_queries_do_not_leak_other_tiers() {
+        use crate::embed::{ModelRegistry, Unit, UnitStore};
+        use crate::indexer::metadata_db::MetadataDb;
+
+        let temp = temp_index("phrase-tiers");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/phrase-tiers/alpha beta.txt",
+                "alpha beta.txt",
+                "unrelated body",
+            ),
+            (
+                "/tmp/kensaku/phrase-tiers/alpha unrelated beta.txt",
+                "alpha unrelated beta.txt",
+                "unrelated body",
+            ),
+            (
+                "/tmp/kensaku/phrase-tiers/semantic.txt",
+                "semantic.txt",
+                "unrelated body",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            // Only the adjacent filename and (not the semantic-only fixture)
+            // are added to the lexical index.
+            if i != 2 {
+                index
+                    .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                    .expect("add phrase tier fixture");
+            }
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let model = ModelRegistry::global();
+        let query_vec = model.embed_to_i8("alpha beta");
+        let mut units = UnitStore::new(model.dim);
+        units.add_unit(
+            Unit {
+                id: 0,
+                node_id: 3,
+                byte_start: 0,
+                byte_end: 5,
+                model_id: model.model_id,
+            },
+            &query_vec,
+        );
+
+        let response = SearchDispatcher::search_response(
+            "\"alpha beta\"",
+            &metadata,
+            &temp.index,
+            Some(&units),
+            true,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/tmp/kensaku/phrase-tiers/alpha beta.txt"],
+            "strict phrase must not leak fuzzy filename or semantic-only hits"
+        );
+        assert!(
+            matches!(
+                response.results[0].match_type,
+                MatchType::Content | MatchType::Both
+            ),
+            "unexpected match type: {:?}",
+            response.results[0].match_type
+        );
+    }
+
+    #[test]
+    fn strict_metadata_matches_cover_names_only_entries_and_paths() {
+        let temp = temp_index("strict-metadata");
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let exact_part = "/tmp/kensaku/meta/301-785-402-0.txt";
+        let near_part = "/tmp/kensaku/meta/301-785-402-00.txt";
+        let dir_path = "/tmp/kensaku/meta/project-notes";
+        let phrase_exact = "/tmp/kensaku/meta/alpha beta.txt";
+        let phrase_near = "/tmp/kensaku/meta/alpha unrelated beta.txt";
+        let nested_path = "/tmp/kensaku/meta/repo/src-tauri/lib.rs";
+        db.upsert(&entry(1, exact_part, "301-785-402-0.txt"))
+            .unwrap();
+        db.upsert(&entry(2, near_part, "301-785-402-00.txt"))
+            .unwrap();
+        let mut dir_entry = entry(3, dir_path, "project-notes");
+        dir_entry.is_dir = true;
+        db.upsert(&dir_entry).unwrap();
+        db.upsert(&entry(4, phrase_exact, "alpha beta.txt"))
+            .unwrap();
+        db.upsert(&entry(5, phrase_near, "alpha unrelated beta.txt"))
+            .unwrap();
+        db.upsert(&entry(6, nested_path, "lib.rs")).unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let part = SearchDispatcher::search_response_fast(
+            "301-785-402-0",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = part.results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec![exact_part]);
+
+        let folder = SearchDispatcher::search_response_fast(
+            "project-notes",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert_eq!(folder.results.len(), 1);
+        assert_eq!(folder.results[0].path, dir_path);
+
+        let phrase = SearchDispatcher::search_response_fast(
+            "\"alpha beta\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = phrase.results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec![phrase_exact]);
+
+        let path_term = SearchDispatcher::search_response_fast(
+            "path:src-tauri",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = path_term.results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec![nested_path]);
+
+        // The metadata tier must not admit entries it cannot fully evaluate:
+        // content-only phrases need the content index, proximity needs the
+        // distance matcher, and every query term must be checked.
+        let content_phrase = SearchDispatcher::search_response_fast(
+            "content:\"alpha beta\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(
+            content_phrase.results.is_empty(),
+            "content-only phrase admitted metadata-only entries: {:?}",
+            content_phrase.results
+        );
+
+        let near_phrase = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" near[3] gamma",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(
+            near_phrase.results.is_empty(),
+            "near[] phrase admitted metadata-only entries: {:?}",
+            near_phrase.results
+        );
+
+        let phrase_plus_missing_term = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" missing",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(
+            phrase_plus_missing_term.results.is_empty(),
+            "phrase with missing term admitted metadata-only entries: {:?}",
+            phrase_plus_missing_term.results
+        );
+    }
+
+    #[test]
+    fn quoted_phrase_next_to_near_keeps_adjacency() {
+        let temp = temp_index("near-phrase");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/near-phrase/good.txt",
+                "good.txt",
+                "alpha beta x gamma",
+            ),
+            (
+                "/tmp/kensaku/near-phrase/reordered.txt",
+                "reordered.txt",
+                "alpha unrelated beta gamma",
+            ),
+            (
+                "/tmp/kensaku/near-phrase/far.txt",
+                "far.txt",
+                "alpha beta one two three four gamma",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .unwrap();
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" near[3] gamma",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/tmp/kensaku/near-phrase/good.txt"]);
+    }
+
+    #[test]
     fn exhaustive_results_ignore_display_limit() {
         let temp = temp_index("exhaustive");
         let index = temp.index.as_ref().unwrap();
@@ -2508,7 +3112,11 @@ mod tests {
             &metadata,
             &candidate_set,
             &candidate_indices,
-            &[(FieldKind::Content, "needle")],
+            &[ContentGroup {
+                kind: FieldKind::Content,
+                text: "needle",
+                phrase: false,
+            }],
             &[],
             EXHAUSTIVE_LIMIT,
             &mut hints,
