@@ -1111,6 +1111,7 @@ pub fn run(state: &AppState) -> DoctorReport {
     // the stale snapshot (which would show a false zero-units warning during a
     // daemon scan).
     let mut daemon_state_error: Option<String> = None;
+    let mut daemon_counts_error: Option<String> = None;
     if let Some(daemon) = state.daemon.as_ref() {
         match daemon.health_flags() {
             Ok(flags) => {
@@ -1120,13 +1121,19 @@ pub fn run(state: &AppState) -> DoctorReport {
                     nodes = counts.nodes;
                     content_docs = counts.content_docs;
                     units = counts.units;
+                } else {
+                    daemon_counts_error =
+                        Some("daemon health response omitted index counts".to_string());
                 }
             }
             Err(error) => daemon_state_error = Some(error),
         }
     }
 
-    let semantic_check = match daemon_state_error.as_deref() {
+    let semantic_error = daemon_state_error
+        .as_deref()
+        .or(daemon_counts_error.as_deref());
+    let semantic_check = match semantic_error {
         Some(error) => daemon_state_unavailable("semantic_index", "Semantic index", error),
         None => check_semantic_index(units, content_docs, nodes, crawling),
     };
