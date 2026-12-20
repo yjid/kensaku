@@ -19,7 +19,7 @@ const EXHAUSTIVE_LIMIT: usize = 10_000;
 pub enum MatchType {
     FileName,
     Content,
-    /// Found by the folded/trigram fallback after exact matches ran short.
+    /// Found by the folded/trigram tier for a look-alike or spelling variant.
     ContentFolded,
     Semantic,
     Visual,
@@ -1442,30 +1442,78 @@ impl SearchDispatcher {
                 }
             }
 
-            // Tier 4: folded trigrams, only when the exact/fuzzy/semantic
-            // tiers left a shortfall. The lower weight keeps these after
-            // exact hits, and raw-text verification has already rejected
-            // broad n-gram noise.
-            if candidates.len() < limit
-                && !search_text.is_empty()
+            // Tier 4: folded trigrams always contribute a small bounded set
+            // of verified look-alike/spelling hits, even when the exact tiers
+            // fill the limit (#281). When the exact tiers leave a shortfall,
+            // folded hits fill the remaining page slots instead of being
+            // capped to the small mixing allowance.
+            //
+            // The folded content query uses only content-bearing terms (Any /
+            // Content), while Name groups stay exact required constraints so a
+            // mixed query cannot match a document that fails either field.
+            // The 0.95 weight places the best folded hits just below the top
+            // exact matches without letting n-gram noise outrank them.
+            let folded_text = bm25_groups
+                .iter()
+                .filter(|(kind, _)| matches!(kind, FieldKind::Any | FieldKind::Content))
+                .map(|(_, text)| *text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let folded_required_groups: Vec<(FieldKind, &str)> = bm25_groups
+                .iter()
+                .copied()
+                .filter(|(kind, _)| *kind == FieldKind::Name)
+                .collect();
+            let exact_candidates = candidates.len();
+            let folded_limit = if exact_candidates >= limit {
+                folded_mix_limit(limit)
+            } else {
+                limit.saturating_sub(exact_candidates)
+            };
+            if folded_limit > 0
+                && !folded_text.is_empty()
                 && !has_near
                 && let Some(c_index) = content_index
             {
-                let w_folded = w_bm25 * 0.55;
+                let w_folded = w_bm25 * 0.95;
+                let filling_shortfall = exact_candidates < limit;
+                // In shortfall mode, folded hits often overlap existing exact
+                // candidates (and are skipped). Size the request to cover those
+                // overlaps so newly inserted folded-only rows can still fill
+                // the page.
+                let folded_request = if filling_shortfall {
+                    limit.saturating_mul(3).max(4)
+                } else {
+                    folded_limit.saturating_mul(4).max(4)
+                };
+                let mut accepted = 0usize;
+                let mut new_rows = 0usize;
                 for (rank, cm) in c_index
-                    .search_folded_filtered(
-                        search_text,
-                        limit * 3,
+                    .search_folded_filtered_excluding(
+                        &folded_text,
+                        &bm25_groups,
+                        &folded_required_groups,
+                        folded_request,
                         scope_prefix.as_deref(),
                         &pushdown_filters,
                     )
                     .into_iter()
                     .enumerate()
                 {
+                    if (filling_shortfall && new_rows >= folded_limit)
+                        || (!filling_shortfall && accepted >= folded_limit)
+                    {
+                        break;
+                    }
                     let Some(orig_idx) = resolve_index(&cm.path) else {
                         continue;
                     };
                     if !candidate_set.contains(orig_idx) {
+                        continue;
+                    }
+                    // Exact content-tier hits (including regex matches) must
+                    // not consume a folded slot or receive extra RRF weight.
+                    if bm25_ranks.contains_key(&cm.path) {
                         continue;
                     }
                     let rrf = w_folded * (1.0 / (60.0 + rank as f64));
@@ -1473,6 +1521,7 @@ impl SearchDispatcher {
                         cand.in_folded = true;
                         cand.rrf_score += rrf;
                     } else {
+                        new_rows += 1;
                         candidates.insert(
                             cm.path,
                             MatchCandidate {
@@ -1487,6 +1536,7 @@ impl SearchDispatcher {
                             },
                         );
                     }
+                    accepted += 1;
                 }
             }
         }
@@ -1673,6 +1723,19 @@ fn semantic_only_floor(model: &ModelRegistry) -> f32 {
 /// semantic matches.
 fn semantic_only_limit(limit: usize) -> usize {
     (limit / 10).clamp(1, 5)
+}
+
+/// How many verified folded/trigram hits one ranked query may mix in.
+///
+/// The tier now runs on every content query instead of only on a shortfall
+/// (#281), so its share of the result set is bounded. One hit for a 10-result
+/// page, five for the 50-result default; never more than the page itself.
+fn folded_mix_limit(limit: usize) -> usize {
+    if limit == 0 {
+        0
+    } else {
+        (limit / 10).clamp(1, 5).min(limit)
+    }
 }
 
 /// Final score for a fused candidate.
@@ -2429,7 +2492,7 @@ mod tests {
     }
 
     #[test]
-    fn folded_content_runs_only_after_exact_shortfall() {
+    fn folded_content_runs_on_shortfall_and_mixes_with_exact_hits() {
         let temp = temp_index("folded-search");
         let index = temp.index.as_ref().unwrap();
         let path = "/tmp/kensaku/folded/donuts.txt";
@@ -2444,10 +2507,45 @@ mod tests {
                 Some("txt"),
             )
             .expect("add document");
-        index.commit().unwrap();
+
+        // #281: exact-term files fill the page, while the one-letter spelling
+        // variant must still be mixed into the results.
+        let variant_path = "/tmp/kensaku/folded/enrolment.pdf";
+        let variant_name = "enrolment.pdf";
+        index
+            .add_or_update(
+                Path::new(variant_path),
+                variant_name,
+                "Confirmation of Enrolment\nThis confirms your enrolment in the programme.",
+                0,
+                0,
+                Some("pdf"),
+            )
+            .expect("add variant document");
 
         let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
         db.upsert(&entry(1, path, name)).unwrap();
+        for i in 0..30 {
+            let distractor_path = format!("/tmp/kensaku/folded/records-{i:02}.txt");
+            let distractor_name = format!("records-{i:02}.txt");
+            let content = format!(
+                "confirmation of enrollment record {i}: enrollment confirmation of the record"
+            );
+            index
+                .add_or_update(
+                    Path::new(&distractor_path),
+                    &distractor_name,
+                    &content,
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .expect("add exact distractor");
+            db.upsert(&entry(i as u64 + 2, &distractor_path, &distractor_name))
+                .unwrap();
+        }
+        db.upsert(&entry(100, variant_path, variant_name)).unwrap();
+        index.commit().unwrap();
         let metadata = MetadataStore::with_db(db);
 
         let folded = SearchDispatcher::search_response_fast(
@@ -2463,7 +2561,32 @@ mod tests {
         assert_eq!(folded.results[0].path, path);
         assert_eq!(folded.results[0].match_type, MatchType::ContentFolded);
 
-        // Exact hits fill the limit, so the folded tier must not run/append.
+        let mixed = SearchDispatcher::search_response_fast(
+            "confirmation of enrollment",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            5,
+            0,
+        );
+        assert_eq!(
+            mixed.results.len(),
+            5,
+            "exact hits should fill the rest of the page"
+        );
+        let variant_rank = mixed
+            .results
+            .iter()
+            .position(|result| result.path == variant_path)
+            .expect("spelling variant must be mixed into a full result page");
+        assert_eq!(
+            mixed.results[variant_rank].match_type,
+            MatchType::ContentFolded
+        );
+
+        // An exact query must still produce only the exact match, not the same
+        // document counted again through the folded tier.
         let exact = SearchDispatcher::search_response_fast(
             "donutsmp",
             &metadata,
@@ -2475,6 +2598,328 @@ mod tests {
         );
         assert_eq!(exact.results.len(), 1);
         assert_eq!(exact.results[0].match_type, MatchType::Content);
+    }
+
+    #[test]
+    fn folded_content_fills_page_when_exact_tier_is_empty() {
+        let temp = temp_index("folded-shortfall");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        for i in 0..3 {
+            let path = format!("/tmp/kensaku/folded-shortfall/records-{i:02}.txt");
+            let name = format!("records-{i:02}.txt");
+            index
+                .add_or_update(
+                    Path::new(&path),
+                    &name,
+                    "Confirmation of Enrolment\nThis confirms your enrolment.",
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .expect("add variant");
+            db.upsert(&entry(i as u64 + 1, &path, &name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "content:enrollment",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert_eq!(
+            response.results.len(),
+            3,
+            "shortfall pages must be filled by folded variants"
+        );
+        assert!(
+            response
+                .results
+                .iter()
+                .all(|result| result.match_type == MatchType::ContentFolded)
+        );
+    }
+
+    #[test]
+    fn folded_shortfall_inserts_new_rows_when_existing_candidates_update() {
+        let temp = temp_index("folded-shortfall-existing");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let fuzzy_path = "/tmp/kensaku/folded-shortfall-existing/donutsmp.txt";
+        let new_path = "/tmp/kensaku/folded-shortfall-existing/notes.txt";
+        for (id, path, name) in [(1, fuzzy_path, "donutsmp.txt"), (2, new_path, "notes.txt")] {
+            index
+                .add_or_update(
+                    Path::new(path),
+                    name,
+                    "Visit donutsmp.net for details",
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .expect("add folded fixture");
+            db.upsert(&entry(id, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "nutsmp",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            2,
+            0,
+        );
+        let mut paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            vec![fuzzy_path, new_path],
+            "a folded update to an existing candidate must not consume a shortfall slot"
+        );
+    }
+
+    #[test]
+    fn folded_content_respects_filters_name_constraints_and_regex_exclusion() {
+        // Metadata filters apply before a folded slot is consumed.
+        let temp = temp_index("folded-filter");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let txt_path = "/tmp/kensaku/folded-filter/a.txt";
+        let pdf_path = "/tmp/kensaku/folded-filter/b.pdf";
+        index
+            .add_or_update(
+                Path::new(txt_path),
+                "a.txt",
+                "Visit donutsmp.net for details",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        index
+            .add_or_update(
+                Path::new(pdf_path),
+                "b.pdf",
+                "Visit donutsmp.net for details",
+                0,
+                0,
+                Some("pdf"),
+            )
+            .unwrap();
+        let mut txt_entry = entry(1, txt_path, "a.txt");
+        txt_entry.extension = Some("txt");
+        db.upsert(&txt_entry).unwrap();
+        let mut pdf_entry = entry(2, pdf_path, "b.pdf");
+        pdf_entry.extension = Some("pdf");
+        db.upsert(&pdf_entry).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let filtered = SearchDispatcher::search_response_fast(
+            "type:pdf content:nutsmp",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            1,
+            0,
+        );
+        let paths: Vec<&str> = filtered
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![pdf_path],
+            "a filtered folded hit must not consume the only slot"
+        );
+
+        // Mixed-field queries keep both the content variant and filename
+        // constraint.
+        let temp = temp_index("folded-mixed");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let wanted = "/tmp/kensaku/folded-mixed/records-01.txt";
+        let wrong_name = "/tmp/kensaku/folded-mixed/notes.txt";
+        index
+            .add_or_update(
+                Path::new(wanted),
+                "records-01.txt",
+                "Confirmation of Enrolment",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        index
+            .add_or_update(
+                Path::new(wrong_name),
+                "notes.txt",
+                "Confirmation of Enrolment",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        db.upsert(&entry(1, wanted, "records-01.txt")).unwrap();
+        db.upsert(&entry(2, wrong_name, "notes.txt")).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let mixed = SearchDispatcher::search_response_fast(
+            "name:records content:enrollment",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = mixed
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![wanted],
+            "folded content must not bypass the exact filename constraint"
+        );
+
+        // A document already matched by the regex exact tier must not get a
+        // second folded contribution.
+        let temp = temp_index("folded-regex");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let exact = "/tmp/kensaku/folded-regex/enrolment.txt";
+        index
+            .add_or_update(
+                Path::new(exact),
+                "enrolment.txt",
+                "Confirmation of Enrolment",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        db.upsert(&entry(1, exact, "enrolment.txt")).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let regex = SearchDispatcher::search_response_fast(
+            "content:enrollment re:\"[Ee]nrolment\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert_eq!(regex.results.len(), 1);
+        assert_eq!(
+            regex.results[0].match_type,
+            MatchType::Content,
+            "regex exact hits must not also receive folded RRF weight"
+        );
+    }
+
+    #[test]
+    fn folded_exclusion_preserves_exact_phrase_membership() {
+        let temp = temp_index("folded-phrase-exclusion");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let helper = "/tmp/kensaku/folded-phrase-exclusion/helper.txt";
+        let exact = "/tmp/kensaku/folded-phrase-exclusion/exact.txt";
+        index
+            .add_or_update(
+                Path::new(helper),
+                "helper.txt",
+                "main helper rs\nmain.r5",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        index
+            .add_or_update(
+                Path::new(exact),
+                "exact.txt",
+                "fn main.rs {}",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        db.upsert(&entry(1, helper, "helper.txt")).unwrap();
+        db.upsert(&entry(2, exact, "exact.txt")).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "content:main.rs",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let types: Vec<(&str, MatchType)> = response
+            .results
+            .iter()
+            .map(|result| (result.path.as_str(), result.match_type.clone()))
+            .collect();
+        assert!(
+            types.contains(&(exact, MatchType::Content)),
+            "exact phrase hit missing: {types:?}"
+        );
+        assert!(
+            types.contains(&(helper, MatchType::ContentFolded)),
+            "folded hit must not be excluded by token-only membership: {types:?}"
+        );
+    }
+
+    #[test]
+    fn folded_content_does_not_leak_into_name_scoped_queries() {
+        let temp = temp_index("folded-name-scope");
+        let index = temp.index.as_ref().unwrap();
+        let path = "/tmp/kensaku/folded/bar.txt";
+        let name = "bar.txt";
+        index
+            .add_or_update(Path::new(path), name, "unique body term", 0, 0, Some("txt"))
+            .expect("add document");
+        index.commit().unwrap();
+
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        db.upsert(&entry(1, path, name)).unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "name:unique",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(
+            response.results.is_empty(),
+            "folded content hits must not bypass a filename-only scope"
+        );
     }
 
     #[test]

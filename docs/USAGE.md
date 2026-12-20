@@ -159,9 +159,10 @@ background 50 at a time, and `/dupes` shows the same screenshot bursts.
 ### How ranking works
 
 Three tiers run in parallel — fuzzy filename, BM25 content, and static-vector
-semantic — then fuse with reciprocal rank fusion. When exact tiers leave a
-shortfall, a folded/trigram fallback catches look-alikes and OCR misreads
-(`ContentFolded`). On top of that: exact/prefix
+semantic — then fuse with reciprocal rank fusion. The folded/trigram tier also
+mixes in a small bounded number of verified look-alikes and spelling variants
+(`ContentFolded`), even when exact results fill the page, so `enrollment` still
+finds a document that says `Enrolment`. On top of that: exact/prefix
 name bonuses, smooth recency, frecency from files you open, and a bounded depth
 penalty. Semantic-only hits below a cosine floor are dropped, so a keyword query
 doesn't return vaguely related documents.
