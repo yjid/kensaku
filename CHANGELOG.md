@@ -20,6 +20,16 @@ versioning: [SemVer](https://semver.org/).
   user, so changes elsewhere under the same root went unnoticed until a manual
   re-index. That directory is now skipped with a log line and the rest of the
   tree is still watched.
+- **Quoted phrases and hyphenated part numbers now match strictly** (#260).
+  Quoted phrases require their words to appear adjacently and in order instead
+  of matching documents that merely contain the same words anywhere. A
+  hyphenated identifier such as `301-785-402-0` is matched as one adjacent,
+  in-order sequence of parts (the hyphen is a token boundary like whitespace),
+  so documents with those parts elsewhere or a different trailing part no
+  longer appear. Exact-phrase and identifier queries skip the folded, semantic
+  and visual tiers, and use a strict metadata name/path matcher so names-only
+  files, directories and `path:` terms still match exactly without admitting
+  fuzzy gap matches.
 - **Agent scope is enforced on every transport, not just the MCP tools.** The
   daemon search RPC and loopback HTTP `GET /search` now reject caller-supplied
   `in:` scopes outside `agent_scoped_roots`, compose the configured roots in,

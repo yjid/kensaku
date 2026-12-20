@@ -186,12 +186,42 @@ fn parse_near_distance(tok: &str) -> Option<u32> {
 /// on both sides (leading, trailing typo, doubled `a near[2] near[3] b`, where
 /// the last distance wins to match the parser) it is dropped, mirroring the
 /// query parser which never pushes it into the term list.
-pub fn rewrite_near_in_group(input: &str) -> String {
+/// Splits a proximity expression into operands, keeping a double-quoted
+/// phrase as one unit even though it contains whitespace.
+///
+/// `rewrite_near_in_group` receives expressions built from already-parsed
+/// terms, and a quoted phrase or hyphenated identifier is wrapped in quotes by
+/// the search layer so its parts stay bound together: `"alpha beta" near[3]
+/// gamma` must become `"alpha beta gamma"~3`, not `alpha "beta gamma"~3`.
+fn near_units(input: &str) -> Vec<String> {
     let tokens: Vec<&str> = input.split_whitespace().collect();
+    let mut units = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if token.starts_with('"') && !token.ends_with('"') {
+            let mut end = i + 1;
+            while end < tokens.len() && !tokens[end].ends_with('"') {
+                end += 1;
+            }
+            if end < tokens.len() {
+                units.push(tokens[i..=end].join(" "));
+                i = end + 1;
+                continue;
+            }
+        }
+        units.push(token.to_string());
+        i += 1;
+    }
+    units
+}
+
+pub fn rewrite_near_in_group(input: &str) -> String {
+    let tokens = near_units(input);
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
-        if parse_near_distance(tokens[i]).is_some() {
+        if parse_near_distance(&tokens[i]).is_some() {
             i += 1;
             continue;
         }
@@ -200,7 +230,7 @@ pub fn rewrite_near_in_group(input: &str) -> String {
         // spaces inside a single word.
         let mut terms: Vec<String> = Vec::new();
         {
-            let cleaned = sanitize_query_text(tokens[i]).trim().to_string();
+            let cleaned = sanitize_query_text(&tokens[i]).trim().to_string();
             if !cleaned.is_empty() {
                 terms.push(cleaned);
             }
@@ -212,7 +242,7 @@ pub fn rewrite_near_in_group(input: &str) -> String {
             // Scan a run of operators; only the last distance in a run binds.
             let mut last_op: Option<u32> = None;
             while j < tokens.len()
-                && let Some(d) = parse_near_distance(tokens[j])
+                && let Some(d) = parse_near_distance(&tokens[j])
             {
                 last_op = Some(d);
                 j += 1;
@@ -223,7 +253,7 @@ pub fn rewrite_near_in_group(input: &str) -> String {
             if j >= tokens.len() {
                 break; // unbound trailing operator
             }
-            let cleaned = sanitize_query_text(tokens[j]).trim().to_string();
+            let cleaned = sanitize_query_text(&tokens[j]).trim().to_string();
             if !cleaned.is_empty() {
                 slop += d;
                 bound = true;
@@ -330,6 +360,15 @@ pub enum FieldKind {
     Name,
     /// Search only `content`.
     Content,
+}
+
+/// One required clause in a content search.
+#[derive(Debug, Clone, Copy)]
+pub struct ContentGroup<'a> {
+    pub kind: FieldKind,
+    pub text: &'a str,
+    /// Require the analyzed tokens to appear adjacently and in order.
+    pub phrase: bool,
 }
 
 /// Filters pushed into the Tantivy query before top-k collection.
@@ -821,6 +860,23 @@ impl ContentIndex {
         )
     }
 
+    /// Like [`Self::search_groups_with_regex`], over typed content groups.
+    pub fn search_groups_with_regex_query(
+        &self,
+        groups: &[ContentGroup<'_>],
+        regex_patterns: &[&str],
+        limit: usize,
+        path_prefix: Option<&str>,
+    ) -> ContentSearchOutcome {
+        self.search_groups_filtered_query(
+            groups,
+            regex_patterns,
+            limit,
+            path_prefix,
+            &ContentFilters::default(),
+        )
+    }
+
     /// Like [`Self::search_groups_with_regex`], with positive ext/size filters
     /// pushed into the Tantivy query before top-k collection.
     pub fn search_groups_filtered(
@@ -831,11 +887,43 @@ impl ContentIndex {
         path_prefix: Option<&str>,
         filters: &ContentFilters,
     ) -> ContentSearchOutcome {
+        let groups: Vec<ContentGroup<'_>> = groups
+            .iter()
+            .map(|&(kind, text)| ContentGroup {
+                kind,
+                text,
+                phrase: false,
+            })
+            .collect();
+        self.search_groups_filtered_query(&groups, regex_patterns, limit, path_prefix, filters)
+    }
+
+    /// Content search over groups that may require strict phrase adjacency.
+    pub fn search_groups_filtered_query(
+        &self,
+        groups: &[ContentGroup<'_>],
+        regex_patterns: &[&str],
+        limit: usize,
+        path_prefix: Option<&str>,
+        filters: &ContentFilters,
+    ) -> ContentSearchOutcome {
         let mut hints = Vec::new();
 
         let mut plain_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for &(kind, text) in groups {
-            let sanitized = if contains_near(text) {
+        for group in groups {
+            let kind = group.kind;
+            let text = group.text;
+            let sanitized = if group.phrase {
+                // Quoting the already-sanitized text makes QueryParser emit a
+                // PhraseQuery (or a single-term query) for each target field,
+                // so every token must appear adjacently and in order.
+                let cleaned = sanitize_query_text(text);
+                let cleaned = cleaned.trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                format!("\"{cleaned}\"")
+            } else if contains_near(text) {
                 rewrite_near_in_group(text)
             } else {
                 sanitize_query_text(text)
@@ -1592,6 +1680,25 @@ mod tests {
         );
         // Plain tokens still pass through sanitization.
         assert_eq!(rewrite_near_in_group("a near[1] c++"), "\"a c\"~1");
+    }
+
+    #[test]
+    fn rewrite_near_keeps_quoted_units_bound() {
+        // A quoted phrase stays one unit, so every one of its tokens is bound
+        // to the near[] phrase instead of only the last word before the gap.
+        assert_eq!(
+            rewrite_near_in_group("\"alpha beta\" near[3] gamma"),
+            "\"alpha beta gamma\"~3"
+        );
+        // Hyphenated identifiers are quoted by the search layer too; the
+        // sanitized parts stay inside the same slop phrase.
+        assert_eq!(
+            rewrite_near_in_group("\"301-785-402-0\" near[2] gamma"),
+            "\"301 785 402 0 gamma\"~2"
+        );
+        // Unbound quoted units degrade to their plain tokens, as before.
+        assert_eq!(rewrite_near_in_group("\"alpha beta\""), "alpha beta");
+        assert_eq!(rewrite_near_in_group("\"alpha beta\" near[3]"), "alpha beta");
     }
 
     #[test]

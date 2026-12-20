@@ -83,7 +83,7 @@ Everything is optional. Filters never replace the text; they narrow the set.
 | `content:timeout` | match file contents only |
 | `re:"fn \\w+"` | regular expression over content + filename |
 | `-node_modules` | exclude term or folder |
-| `"exact phrase"` | phrase |
+| `"exact phrase"` | adjacent, in-order phrase |
 | `mouse near[5] button` | terms within 5 words |
 | `mode:exhaustive` | return every match, path-sorted (no ranked tiers) |
 
@@ -98,6 +98,12 @@ name:Cargo content:workspace
 -node_modules docker error
 re:"TODO|FIXME" ext:rs
 ```
+
+Hyphenated identifiers such as `301-785-402-0` are matched as one adjacent,
+in-order sequence of parts, so a document containing those parts elsewhere or
+with a different trailing part does not match. The hyphen is a token boundary
+like whitespace. Quoted phrases require the words to appear adjacently and in
+order.
 
 ### Plain language
 
