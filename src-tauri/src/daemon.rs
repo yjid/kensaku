@@ -207,6 +207,46 @@ mod tests {
         assert!(!no_daemon_requested(Some(std::ffi::OsStr::new(""))));
         assert!(no_daemon_requested(Some(std::ffi::OsStr::new("1"))));
     }
+
+    #[test]
+    fn health_flags_require_live_and_index_counts() {
+        let parsed = parse_health_flags(&serde_json::json!({
+            "watcher_ok": true,
+            "crawling": false,
+            "state": {
+                "files": 12,
+                "dirs": 3,
+                "content_docs": 9,
+                "semantic_units": 40,
+            },
+        }))
+        .expect("valid health response");
+        assert!(parsed.watcher_ok);
+        assert!(!parsed.crawling);
+        let counts = parsed.counts.expect("index counts");
+        assert_eq!(counts.nodes, 15);
+        assert_eq!(counts.content_docs, 9);
+        assert_eq!(counts.units, 40);
+
+        // The daemon's error arm still reports live flags without `state`;
+        // keep those flags and treat counts as unknown instead of discarding
+        // the whole response.
+        let flags_only = parse_health_flags(&serde_json::json!({
+            "watcher_ok": true,
+            "crawling": true,
+        }))
+        .expect("flags without counts");
+        assert!(flags_only.watcher_ok);
+        assert!(flags_only.crawling);
+        assert!(flags_only.counts.is_none());
+
+        // A pre-PR daemon cannot report live crawl state; make that distinct
+        // from a malformed response so Health can say the state is unavailable.
+        let err = parse_health_flags(&serde_json::json!({"watcher_ok": true}))
+            .expect_err("missing crawling");
+        assert!(err.contains("live scan state"), "got: {err}");
+        assert!(parse_health_flags(&serde_json::json!({"crawling": false})).is_err());
+    }
 }
 
 /// Whether the GUI may spawn its own helper daemon for `os`.
@@ -232,6 +272,59 @@ fn daemon_spawn_allowed() -> bool {
 #[cfg(unix)]
 fn no_daemon_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
+}
+
+/// Index counts reported by the daemon's `health` RPC. The GUI's read-only
+/// manager is a startup snapshot, so its own counts can go stale after a
+/// daemon crawl or rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonIndexCounts {
+    pub nodes: usize,
+    pub content_docs: u64,
+    pub units: usize,
+}
+
+/// Live crawl/watcher flags and optional index counts reported by the
+/// daemon's `health` RPC. Counts are absent when `state_json()` failed (the
+/// daemon still reports its live flags) so the doctor can use the flags
+/// without treating missing counts as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonHealth {
+    pub watcher_ok: bool,
+    pub crawling: bool,
+    pub counts: Option<DaemonIndexCounts>,
+}
+
+fn parse_health_flags(value: &Value) -> Result<DaemonHealth, String> {
+    let watcher_ok = value
+        .get("watcher_ok")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "invalid health response: missing watcher_ok".to_string())?;
+    let crawling = value
+        .get("crawling")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            "daemon does not report live scan state (missing crawling); restart the daemon"
+                .to_string()
+        })?;
+    let counts = value.get("state").and_then(|state| {
+        let count = |key: &str| state.get(key).and_then(Value::as_u64);
+        let files = count("files")?;
+        let dirs = count("dirs")?;
+        let nodes = usize::try_from(files.saturating_add(dirs)).unwrap_or(usize::MAX);
+        let content_docs = count("content_docs")?;
+        let units = usize::try_from(count("semantic_units")?).unwrap_or(usize::MAX);
+        Some(DaemonIndexCounts {
+            nodes,
+            content_docs,
+            units,
+        })
+    });
+    Ok(DaemonHealth {
+        watcher_ok,
+        crawling,
+        counts,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -421,6 +514,14 @@ impl DaemonClient {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
+    /// Live watcher/crawl flags from the daemon. The read-only GUI indexer
+    /// always reports `is_crawling == false` and `watcher_ok == false`, so
+    /// health checks must ask the process that owns the crawl.
+    pub fn health_flags(&self) -> Result<DaemonHealth, String> {
+        let value = request("health", serde_json::json!({}))?;
+        parse_health_flags(&value)
+    }
+
     pub fn get_config(&self) -> Result<KensakuConfig, String> {
         let value = request("get_config", serde_json::json!({}))?;
         serde_json::from_value(value).map_err(|e| e.to_string())
@@ -433,6 +534,14 @@ impl DaemonClient {
 
     pub fn reindex(&self) -> Result<(), String> {
         request("reindex", serde_json::json!({}))?;
+        Ok(())
+    }
+
+    /// Full in-place rebuild performed by the daemon that owns the index.
+    /// Unlike the MCP `reindex` RPC this is the GUI's explicit rebuild action,
+    /// so it is not gated on `mcp_allow_reindex`.
+    pub fn rebuild_index(&self) -> Result<(), String> {
+        request("rebuild", serde_json::json!({}))?;
         Ok(())
     }
 

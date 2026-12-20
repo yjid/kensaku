@@ -260,30 +260,42 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
 
         let result = match method {
             "ping" => Ok(json!({"ok": true, "protocol_version": 1})),
-            "health" => match manager.state_json() {
-                Ok(state) => Ok(json!({
-                    "ok": true,
-                    "daemon": true,
-                    "protocol_version": 1,
-                    "pid": std::process::id(),
-                    "watcher_ok": manager.watcher_ok(),
-                    "db": true,
-                    "index": state["content_index_ready"].as_bool().unwrap_or(false),
-                    "model": state["active_model_id"].as_u64().is_some(),
-                    "state": state,
-                })),
-                Err(e) => Ok(json!({
-                    "ok": true,
-                    "daemon": true,
-                    "protocol_version": 1,
-                    "pid": std::process::id(),
-                    "watcher_ok": manager.watcher_ok(),
-                    "db": false,
-                    "index": false,
-                    "model": false,
-                    "error": e,
-                })),
-            },
+            "health" => {
+                // state_json() samples the unit count before this handler
+                // reads the crawl flag. A crawl that finishes in between
+                // would otherwise pair its earlier (possibly zero) count
+                // with crawling=false, and Health would diagnose a populated
+                // index as missing units. Report a scan that overlaps either
+                // sample as still crawling.
+                let crawling_before = manager.is_crawling();
+                let crawling = || crawling_before || manager.is_crawling();
+                match manager.state_json() {
+                    Ok(state) => Ok(json!({
+                        "ok": true,
+                        "daemon": true,
+                        "protocol_version": 1,
+                        "pid": std::process::id(),
+                        "watcher_ok": manager.watcher_ok(),
+                        "crawling": crawling(),
+                        "db": true,
+                        "index": state["content_index_ready"].as_bool().unwrap_or(false),
+                        "model": state["active_model_id"].as_u64().is_some(),
+                        "state": state,
+                    })),
+                    Err(e) => Ok(json!({
+                        "ok": true,
+                        "daemon": true,
+                        "protocol_version": 1,
+                        "pid": std::process::id(),
+                        "watcher_ok": manager.watcher_ok(),
+                        "crawling": crawling(),
+                        "db": false,
+                        "index": false,
+                        "model": false,
+                        "error": e,
+                    })),
+                }
+            }
             "get_stats" => kensaku_lib::commands::stats_for(manager),
             "get_home_data" => kensaku_lib::commands::home_data_for(manager)
                 .and_then(|data| serde_json::to_value(data).map_err(|e| e.to_string())),
@@ -365,6 +377,9 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     Ok(json!({"started": true}))
                 }
             }
+            "rebuild" => Arc::clone(manager)
+                .rebuild_all()
+                .map(|()| json!({"started": true})),
             "rescan" => {
                 // GUI-initiated re-scan of the watched folders. Unlike the
                 // MCP `reindex` tool this is not gated on
@@ -376,11 +391,26 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                 // would either use stale watched dirs or, worse, the default
                 // pre-setup roots if setup finished while the daemon was up.
                 let _ = manager.apply_config(KensakuConfig::load());
-                // A cancelled first scan may still be finishing its last
-                // files; starting now would hit the running gate and do
-                // nothing, so wait for it to end.
-                manager.start_indexing_when_idle();
-                Ok(json!({"started": true}))
+                // If the content index could not be opened at startup, a
+                // plain rescan returns success without ever starting; rebuild
+                // to reopen it. Otherwise keep the existing index and just
+                // crawl/watcher-restart non-destructively.
+                let index_writable = manager
+                    .content_index
+                    .read()
+                    .as_ref()
+                    .is_some_and(|index| index.is_writable());
+                if index_writable {
+                    // A cancelled first scan may still be finishing its last
+                    // files; starting now would hit the running gate and do
+                    // nothing, so wait for it to end.
+                    manager.start_indexing_when_idle();
+                    Ok(json!({"started": true}))
+                } else {
+                    Arc::clone(manager)
+                        .rebuild_all()
+                        .map(|()| json!({"started": true}))
+                }
             }
             "cancel_setup_scan" => manager.cancel_setup_scan().map(|()| json!({"ok": true})),
             "search" => {

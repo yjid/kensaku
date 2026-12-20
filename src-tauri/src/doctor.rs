@@ -525,11 +525,26 @@ fn is_heavy_scan(report: &crate::indexer::CrawlReport) -> bool {
     unexplained > 0 && unexplained * 2 > report.walked
 }
 
-fn check_semantic_index(units: usize) -> DoctorCheck {
+fn check_semantic_index(
+    units: usize,
+    content_docs: u64,
+    nodes: usize,
+    crawling: bool,
+) -> DoctorCheck {
+    let model = crate::embed::ModelRegistry::global();
+    check_semantic_index_for(&model, units, content_docs, nodes, crawling)
+}
+
+fn check_semantic_index_for(
+    model: &crate::embed::ModelRegistry,
+    units: usize,
+    content_docs: u64,
+    nodes: usize,
+    crawling: bool,
+) -> DoctorCheck {
     const ID: &str = "semantic_index";
     const LABEL: &str = "Semantic index";
 
-    let model = crate::embed::ModelRegistry::global();
     if !model.is_enabled() {
         return ok(
             ID,
@@ -571,15 +586,56 @@ fn check_semantic_index(units: usize) -> DoctorCheck {
     }
 
     if units > 0 {
-        ok(ID, LABEL, detail)
-    } else {
+        return ok(ID, LABEL, detail);
+    }
+
+    // Like the watcher check: zero units during an active scan is expected,
+    // not a fault. Warning about it would make every first-scan Health check
+    // look broken.
+    if crawling {
+        return ok(
+            ID,
+            LABEL,
+            format!("{detail} · no units indexed yet; indexing is in progress"),
+        );
+    }
+
+    // The old message always blamed missing model files, even when the real
+    // model was loaded and the actual gap was that no content had been
+    // extracted (or no files had been indexed at all). Name the cause instead.
+    if nodes == 0 {
+        return warn(
+            ID,
+            LABEL,
+            format!("{detail} · no files indexed yet"),
+            Some("Add a watched folder in Settings, then let the first scan finish.".to_string()),
+        );
+    }
+
+    if content_docs == 0 {
+        return with_action(
+            warn(
+                ID,
+                LABEL,
+                format!("{detail} · no units indexed yet · no content documents indexed"),
+                Some(
+                    "Check that the watched folders are not set to Names only, then run >reindex."
+                        .to_string(),
+                ),
+            ),
+            DoctorAction::new("reindex", "Rebuild the index"),
+        );
+    }
+
+    with_action(
         warn(
             ID,
             LABEL,
-            format!("{} · no units indexed yet", detail),
-            Some("Run >reindex once model files are available.".to_string()),
-        )
-    }
+            format!("{detail} · no units indexed yet · {content_docs} content document(s) indexed"),
+            Some("Run >reindex to rebuild semantic units from the indexed content.".to_string()),
+        ),
+        DoctorAction::new("reindex", "Rebuild the index"),
+    )
 }
 
 fn check_watched_folders(state: &AppState) -> DoctorCheck {
@@ -638,11 +694,20 @@ fn check_watched_folders(state: &AppState) -> DoctorCheck {
     )
 }
 
-fn check_watcher(state: &AppState) -> DoctorCheck {
+fn daemon_state_unavailable(id: &str, label: &str, error: &str) -> DoctorCheck {
+    warn(
+        id,
+        label,
+        format!("Could not read live daemon state: {error}"),
+        Some("Restart the Kensaku daemon, then refresh Health.".to_string()),
+    )
+}
+
+fn check_watcher(watcher_ok: bool, crawling: bool) -> DoctorCheck {
     const ID: &str = "watcher";
     const LABEL: &str = "File watcher";
 
-    if state.indexer.watcher_ok() {
+    if watcher_ok {
         return ok(ID, LABEL, "Live filesystem watcher is running.".to_string());
     }
 
@@ -650,7 +715,7 @@ fn check_watcher(state: &AppState) -> DoctorCheck {
     // so this state is expected while a scan runs. Reporting it as a warning
     // meant every Health check taken during the launch scan looked broken, and
     // the suggested fix (reindex) would restart what was about to start anyway.
-    if state.indexer.is_crawling() {
+    if crawling {
         return ok(
             ID,
             LABEL,
@@ -1028,8 +1093,54 @@ fn check_external_extractors(
 pub fn run(state: &AppState) -> DoctorReport {
     let config_dir = KensakuConfig::config_dir();
 
-    let nodes = state.indexer.metadata.read().len();
-    let units = state.indexer.unit_store.read().len();
+    let mut nodes = state.indexer.metadata.read().len();
+    let mut content_docs = state
+        .indexer
+        .content_index
+        .read()
+        .as_ref()
+        .map(|index| index.num_docs())
+        .unwrap_or(0);
+    let mut units = state.indexer.unit_store.read().len();
+    let mut watcher_ok = state.indexer.watcher_ok();
+    let mut crawling = state.indexer.is_crawling();
+    // In daemon mode the in-process manager is a read-only startup snapshot:
+    // its crawl/watcher flags are always false and its counts never update
+    // after a daemon crawl or rebuild. Ask the owner for the live values. If
+    // the live state is unavailable, report that instead of diagnosing from
+    // the stale snapshot (which would show a false zero-units warning during a
+    // daemon scan).
+    let mut daemon_state_error: Option<String> = None;
+    let mut daemon_counts_error: Option<String> = None;
+    if let Some(daemon) = state.daemon.as_ref() {
+        match daemon.health_flags() {
+            Ok(flags) => {
+                watcher_ok = flags.watcher_ok;
+                crawling = flags.crawling;
+                if let Some(counts) = flags.counts {
+                    nodes = counts.nodes;
+                    content_docs = counts.content_docs;
+                    units = counts.units;
+                } else {
+                    daemon_counts_error =
+                        Some("daemon health response omitted index counts".to_string());
+                }
+            }
+            Err(error) => daemon_state_error = Some(error),
+        }
+    }
+
+    let semantic_error = daemon_state_error
+        .as_deref()
+        .or(daemon_counts_error.as_deref());
+    let semantic_check = match semantic_error {
+        Some(error) => daemon_state_unavailable("semantic_index", "Semantic index", error),
+        None => check_semantic_index(units, content_docs, nodes, crawling),
+    };
+    let watcher_check = match daemon_state_error.as_deref() {
+        Some(error) => daemon_state_unavailable("watcher", "File watcher", error),
+        None => check_watcher(watcher_ok, crawling),
+    };
 
     let mut checks = vec![
         check_config_dir_writable(),
@@ -1039,9 +1150,9 @@ pub fn run(state: &AppState) -> DoctorReport {
         check_metadata_db(&config_dir),
         check_full_text_index(nodes),
         check_last_crawl(),
-        check_semantic_index(units),
+        semantic_check,
         check_watched_folders(state),
-        check_watcher(state),
+        watcher_check,
         check_external_extractors(
             &state.indexer.config.read().extractors,
             &external::recent_failures(),
@@ -1209,5 +1320,104 @@ mod tests {
     #[test]
     fn an_empty_walk_is_not_a_heavy_scan() {
         assert!(!is_heavy_scan(&crawl(0, 0, 0, "nothing changed")));
+    }
+
+    #[test]
+    fn semantic_check_does_not_blame_model_files_when_content_is_missing() {
+        // #270: provider/model were loaded, but files were indexed with zero
+        // content documents and zero semantic units.
+        let model = crate::embed::ModelRegistry::new_static();
+        let check = check_semantic_index_for(&model, 0, 0, 1_458_625, false);
+        assert_eq!(check.status, "warn");
+        assert!(
+            check.detail.contains("no content documents indexed"),
+            "got: {}",
+            check.detail
+        );
+        let fix = check.fix.expect("fix text");
+        assert!(!fix.contains("model files"), "misleading fix: {fix}");
+        assert!(fix.contains("Names only"), "got: {fix}");
+        assert_eq!(
+            check.action.map(|action| action.kind),
+            Some("reindex".to_string())
+        );
+    }
+
+    #[test]
+    fn semantic_check_points_at_reindex_when_content_exists_without_units() {
+        let model = crate::embed::ModelRegistry::new_static();
+        let check = check_semantic_index_for(&model, 0, 42, 100, false);
+        assert_eq!(check.status, "warn");
+        assert!(
+            check.detail.contains("42 content document"),
+            "got: {}",
+            check.detail
+        );
+        let fix = check.fix.expect("fix text");
+        assert!(fix.contains(">reindex"), "got: {fix}");
+        assert_eq!(
+            check.action.map(|action| action.kind),
+            Some("reindex".to_string())
+        );
+    }
+
+    #[test]
+    fn semantic_check_is_ok_while_an_index_scan_is_running() {
+        let model = crate::embed::ModelRegistry::new_static();
+        let check = check_semantic_index_for(&model, 0, 0, 0, true);
+        assert_eq!(check.status, "ok");
+        assert!(check.fix.is_none());
+        assert!(
+            check.detail.contains("indexing is in progress"),
+            "got: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn semantic_check_reports_an_empty_index_as_no_files() {
+        let model = crate::embed::ModelRegistry::new_static();
+        let check = check_semantic_index_for(&model, 0, 0, 0, false);
+        assert_eq!(check.status, "warn");
+        assert!(
+            check.detail.contains("no files indexed yet"),
+            "got: {}",
+            check.detail
+        );
+        let fix = check.fix.expect("fix text");
+        assert!(!fix.contains("model files"), "misleading fix: {fix}");
+        assert!(check.action.is_none());
+    }
+
+    #[test]
+    fn watcher_check_accepts_daemon_crawl_state() {
+        let running = check_watcher(true, false);
+        assert_eq!(running.status, "ok");
+        assert!(running.action.is_none());
+
+        let scanning = check_watcher(false, true);
+        assert_eq!(scanning.status, "ok");
+        assert!(scanning.fix.is_none());
+        assert!(scanning.action.is_none());
+
+        let stopped = check_watcher(false, false);
+        assert_eq!(stopped.status, "warn");
+        assert_eq!(
+            stopped.action.map(|action| action.kind),
+            Some("restart-watcher".to_string())
+        );
+    }
+
+    #[test]
+    fn semantic_check_accepts_units_and_disabled_provider() {
+        let enabled = crate::embed::ModelRegistry::new_static();
+        let check = check_semantic_index_for(&enabled, 12, 42, 100, false);
+        assert_eq!(check.status, "ok");
+        assert!(check.fix.is_none());
+
+        let disabled = crate::embed::ModelRegistry::new_none();
+        let check = check_semantic_index_for(&disabled, 0, 0, 0, false);
+        assert_eq!(check.status, "ok");
+        assert!(check.detail.contains("disabled"), "got: {}", check.detail);
     }
 }

@@ -14,6 +14,15 @@ versioning: [SemVer](https://semver.org/).
   settings and index across `scoop update`.
 
 ### Fixed
+- **The Semantic index health check no longer blames missing model files**
+  (#270). When semantic units are still zero it now reports whether files or
+  content documents are missing, stays quiet while a scan is in progress, and
+  offers a rebuild action when indexed content exists but has not produced
+  units. In daemon mode the live scan state, index counts and rebuild/rescan
+  actions are routed through the daemon, so the check stays accurate and the
+  buttons work; unavailable live state is reported instead of diagnosing from
+  the stale read-only snapshot, and restarting the watcher keeps the existing
+  index on the normal path rather than wiping it.
 - **One unreadable folder no longer stops live updates for the folders after
   it** (#265). On Linux the watcher stopped registering directories at the
   first one it could not open, such as a Docker bind mount owned by another
