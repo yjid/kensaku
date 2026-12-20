@@ -260,32 +260,42 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
 
         let result = match method {
             "ping" => Ok(json!({"ok": true, "protocol_version": 1})),
-            "health" => match manager.state_json() {
-                Ok(state) => Ok(json!({
-                    "ok": true,
-                    "daemon": true,
-                    "protocol_version": 1,
-                    "pid": std::process::id(),
-                    "watcher_ok": manager.watcher_ok(),
-                    "crawling": manager.is_crawling(),
-                    "db": true,
-                    "index": state["content_index_ready"].as_bool().unwrap_or(false),
-                    "model": state["active_model_id"].as_u64().is_some(),
-                    "state": state,
-                })),
-                Err(e) => Ok(json!({
-                    "ok": true,
-                    "daemon": true,
-                    "protocol_version": 1,
-                    "pid": std::process::id(),
-                    "watcher_ok": manager.watcher_ok(),
-                    "crawling": manager.is_crawling(),
-                    "db": false,
-                    "index": false,
-                    "model": false,
-                    "error": e,
-                })),
-            },
+            "health" => {
+                // state_json() samples the unit count before this handler
+                // reads the crawl flag. A crawl that finishes in between
+                // would otherwise pair its earlier (possibly zero) count
+                // with crawling=false, and Health would diagnose a populated
+                // index as missing units. Report a scan that overlaps either
+                // sample as still crawling.
+                let crawling_before = manager.is_crawling();
+                let crawling = || crawling_before || manager.is_crawling();
+                match manager.state_json() {
+                    Ok(state) => Ok(json!({
+                        "ok": true,
+                        "daemon": true,
+                        "protocol_version": 1,
+                        "pid": std::process::id(),
+                        "watcher_ok": manager.watcher_ok(),
+                        "crawling": crawling(),
+                        "db": true,
+                        "index": state["content_index_ready"].as_bool().unwrap_or(false),
+                        "model": state["active_model_id"].as_u64().is_some(),
+                        "state": state,
+                    })),
+                    Err(e) => Ok(json!({
+                        "ok": true,
+                        "daemon": true,
+                        "protocol_version": 1,
+                        "pid": std::process::id(),
+                        "watcher_ok": manager.watcher_ok(),
+                        "crawling": crawling(),
+                        "db": false,
+                        "index": false,
+                        "model": false,
+                        "error": e,
+                    })),
+                }
+            }
             "get_stats" => kensaku_lib::commands::stats_for(manager),
             "get_home_data" => kensaku_lib::commands::home_data_for(manager)
                 .and_then(|data| serde_json::to_value(data).map_err(|e| e.to_string())),
