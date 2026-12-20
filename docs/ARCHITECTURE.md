@@ -110,8 +110,9 @@ the number used in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## 4. Index tiers
 
-Four tiers run or short-circuit in this order. Exact work always gets the first
-chance to fill the result limit.
+Four tiers run or short-circuit in this order. Exact work gets the first chance
+to fill the result limit; the folded tier always contributes a small bounded mix
+of verified variants, excluding documents the exact query already matched.
 
 ### 4.1 Fuzzy filename (`search/fuzzy.rs`)
 
@@ -165,13 +166,21 @@ An optional `smart` model compiles behind the `smart-embeddings` feature. It is
 opt-in, uses ONNX Runtime, and falls back to the static table with a visible
 reason if missing.
 
-### 4.4 Folded / substring fallback
+### 4.4 Folded / substring mixing
 
-When exact tiers leave a shortfall, look-alike normalization (`0/o`, `1/l/i`,
-`5/s`, `8/b`, `m/rn`, `w/vv`, `d/cl`) plus Tantivy's trigram tokenizer finds
-partial words and OCR misreads. Each candidate is verified against
-`content_raw`; a misread is allowed only within the word-length rule. Folded
-hits always rank after exact hits and are marked `ContentFolded`.
+Folded search runs on every content-bearing query. Look-alike normalization
+(`0/o`, `1/l/i`, `5/s`, `8/b`, `m/rn`, `w/vv`, `d/cl`) plus Tantivy's trigram
+tokenizer finds partial words and OCR misreads; each candidate is verified
+against `content_raw`, and a misread is allowed only within the word-length
+rule. Documents already matched by the exact query are excluded, including
+phrase literals and regex matches.
+
+On a full page folded hits contribute a bounded mixing allowance (one for ten
+results, up to five for fifty) at `0.95 ×` the BM25 weight, so the best variants
+interleave just below the strongest exact matches rather than always following
+them. When the exact tiers leave a shortfall, folded hits fill the remaining
+page slots. Mixed queries use only content-bearing terms for folded matching
+and keep exact filename constraints. Folded hits are marked `ContentFolded`.
 
 ## 5. Query pipeline
 

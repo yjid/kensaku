@@ -10,11 +10,118 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::query::{
-    AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, RegexQuery, TermQuery,
+    AllQuery, BooleanQuery, EnableScoring, Explanation, Occur, Query, QueryClone, QueryParser,
+    RangeQuery, RegexQuery, Scorer, TermQuery, Weight,
 };
 use tantivy::schema::*;
 use tantivy::tokenizer::NgramTokenizer;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+use tantivy::{
+    DocId, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Score, SeekDangerResult,
+    SegmentReader, TERMINATED, TantivyDocument, Term, doc,
+};
+
+/// Wraps an exact query used as a `MustNot` clause so its scorer exposes a
+/// safe `seek_danger`. Tantivy 0.27's `PhraseScorer::seek_danger` asserts that
+/// the target is not before the current doc, while `Exclude` probes with the
+/// first underlying doc (which may precede the phrase's first match). Routing
+/// probes through the normal `seek` keeps phrase exclusions panic-free without
+/// changing which documents match.
+#[derive(Debug)]
+struct SafeExclusionQuery {
+    inner: Box<dyn Query>,
+}
+
+impl Clone for SafeExclusionQuery {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.box_clone(),
+        }
+    }
+}
+
+impl Query for SafeExclusionQuery {
+    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(SafeExclusionWeight {
+            inner: self.inner.weight(enable_scoring)?,
+        }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.inner.query_terms(visitor);
+    }
+}
+
+struct SafeExclusionWeight {
+    inner: Box<dyn Weight>,
+}
+
+impl Weight for SafeExclusionWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(Box::new(SafeExclusionScorer {
+            inner: self.inner.scorer(reader, boost)?,
+        }))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        self.inner.explain(reader, doc)
+    }
+
+    fn count(&self, reader: &SegmentReader) -> tantivy::Result<u32> {
+        self.inner.count(reader)
+    }
+}
+
+struct SafeExclusionScorer {
+    inner: Box<dyn Scorer>,
+}
+
+impl DocSet for SafeExclusionScorer {
+    fn advance(&mut self) -> DocId {
+        self.inner.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        let doc = self.inner.doc();
+        if doc == TERMINATED || doc >= target {
+            doc
+        } else {
+            self.inner.seek(target)
+        }
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        if target >= TERMINATED {
+            return SeekDangerResult::SeekLowerBound(target);
+        }
+        let doc = self.inner.doc();
+        if doc == target {
+            SeekDangerResult::Found
+        } else if doc < target {
+            let next = self.inner.seek(target);
+            if next == target {
+                SeekDangerResult::Found
+            } else {
+                SeekDangerResult::SeekLowerBound(next)
+            }
+        } else {
+            SeekDangerResult::SeekLowerBound(doc)
+        }
+    }
+
+    fn doc(&self) -> DocId {
+        self.inner.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.inner.size_hint()
+    }
+}
+
+impl Scorer for SafeExclusionScorer {
+    fn score(&mut self) -> Score {
+        self.inner.score()
+    }
+}
 
 /// Converts a size predicate into Tantivy term bounds over the `size` fast
 /// field.
@@ -833,30 +940,6 @@ impl ContentIndex {
     ) -> ContentSearchOutcome {
         let mut hints = Vec::new();
 
-        let mut plain_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for &(kind, text) in groups {
-            let sanitized = if contains_near(text) {
-                rewrite_near_in_group(text)
-            } else {
-                sanitize_query_text(text)
-            };
-            if sanitized.trim().is_empty() {
-                continue;
-            }
-            let fields = match kind {
-                FieldKind::Any => vec![self.filename_field, self.content_field],
-                FieldKind::Name => vec![self.filename_field],
-                FieldKind::Content => vec![self.content_field],
-            };
-            let mut parser = QueryParser::for_index(&self.index, fields);
-            parser.set_conjunction_by_default();
-            // `sanitize_query_text` removes every parser metacharacter, so this
-            // should always succeed; skip the group if it somehow does not.
-            if let Ok(parsed) = parser.parse_query(&sanitized) {
-                plain_clauses.push((Occur::Must, parsed));
-            }
-        }
-
         let mut regex_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for &pattern in regex_patterns {
             if pattern.is_empty() {
@@ -889,11 +972,7 @@ impl ContentIndex {
             }
         }
 
-        let plain_query: Option<Box<dyn Query>> = if plain_clauses.is_empty() {
-            None
-        } else {
-            Some(Box::new(BooleanQuery::new(plain_clauses)))
-        };
+        let plain_query = self.parse_content_groups(groups);
         let regex_query: Option<Box<dyn Query>> = if regex_clauses.is_empty() {
             None
         } else {
@@ -918,7 +997,39 @@ impl ContentIndex {
         ContentSearchOutcome { matches, hints }
     }
 
-    /// Folded trigram search used only when exact BM25 left a shortfall.
+    /// Parses field-scoped plain term groups into one conjunction query.
+    fn parse_content_groups(&self, groups: &[(FieldKind, &str)]) -> Option<Box<dyn Query>> {
+        let mut plain_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for &(kind, text) in groups {
+            let sanitized = if contains_near(text) {
+                rewrite_near_in_group(text)
+            } else {
+                sanitize_query_text(text)
+            };
+            if sanitized.trim().is_empty() {
+                continue;
+            }
+            let fields = match kind {
+                FieldKind::Any => vec![self.filename_field, self.content_field],
+                FieldKind::Name => vec![self.filename_field],
+                FieldKind::Content => vec![self.content_field],
+            };
+            let mut parser = QueryParser::for_index(&self.index, fields);
+            parser.set_conjunction_by_default();
+            // `sanitize_query_text` removes every parser metacharacter, so this
+            // should always succeed; skip the group if it somehow does not.
+            if let Ok(parsed) = parser.parse_query(&sanitized) {
+                plain_clauses.push((Occur::Must, parsed));
+            }
+        }
+        if plain_clauses.is_empty() {
+            None
+        } else {
+            Some(Box::new(BooleanQuery::new(plain_clauses)))
+        }
+    }
+
+    /// Folded trigram search for look-alikes and spelling variants.
     ///
     /// Candidates are retrieved from the 3-gram field, then verified against
     /// the stored raw text with a length-dependent edit budget. This rejects
@@ -936,6 +1047,28 @@ impl ContentIndex {
     pub fn search_folded_filtered(
         &self,
         query: &str,
+        limit: usize,
+        path_prefix: Option<&str>,
+        filters: &ContentFilters,
+    ) -> Vec<ContentMatch> {
+        self.search_folded_filtered_excluding(query, &[], &[], limit, path_prefix, filters)
+    }
+
+    /// Folded search that skips documents already matched exactly by
+    /// `exclude_groups` and enforces exact `required_groups` (for example
+    /// `name:` constraints in a mixed field query).
+    ///
+    /// Ranked results mix a small number of folded hits into a full exact
+    /// result set, so returning exact documents again would waste the bounded
+    /// slot and hide the spelling variant that prompted the search (#281).
+    /// Exact membership is checked with the parsed query's own semantics
+    /// (including phrase literals such as `main.rs`) via each candidate's
+    /// explanation, avoiding a `PhraseScorer` inside a `MustNot` clause.
+    pub fn search_folded_filtered_excluding(
+        &self,
+        query: &str,
+        exclude_groups: &[(FieldKind, &str)],
+        required_groups: &[(FieldKind, &str)],
         limit: usize,
         path_prefix: Option<&str>,
         filters: &ContentFilters,
@@ -979,7 +1112,18 @@ impl ContentIndex {
             return Vec::new();
         }
 
-        let boolean_query: Box<dyn Query> = Box::new(BooleanQuery::new(term_groups));
+        let folded_query: Box<dyn Query> = Box::new(BooleanQuery::new(term_groups));
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, folded_query)];
+        if let Some(required) = self.parse_content_groups(required_groups) {
+            clauses.push((Occur::Must, required));
+        }
+        if let Some(exact) = self.parse_content_groups(exclude_groups) {
+            clauses.push((
+                Occur::MustNot,
+                Box::new(SafeExclusionQuery { inner: exact }),
+            ));
+        }
+        let boolean_query: Box<dyn Query> = Box::new(BooleanQuery::new(clauses));
         let effective_query = self.effective_query(boolean_query, path_prefix, filters);
 
         let searcher = self.reader.searcher();

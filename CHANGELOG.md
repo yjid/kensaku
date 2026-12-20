@@ -20,6 +20,16 @@ versioning: [SemVer](https://semver.org/).
   user, so changes elsewhere under the same root went unnoticed until a manual
   re-index. That directory is now skipped with a log line and the rest of the
   tree is still watched.
+- **Spelling variants are mixed into full result pages** (#281). The
+  folded/trigram tier now runs on every content query instead of only when the
+  exact tiers leave a shortfall, excludes documents already matched exactly
+  (preserving phrase and regex membership), and contributes a bounded number of
+  verified look-alike/one-edit hits just below the strongest exact matches.
+  Shortfall pages are still filled by variants (counting only newly inserted
+  rows when a variant also updates an existing candidate), filtered or
+  mixed-field hits do not consume slots they cannot satisfy, and a query for
+  `enrollment` now finds a document containing `Enrolment` even when exact
+  files fill the limit.
 - **Agent scope is enforced on every transport, not just the MCP tools.** The
   daemon search RPC and loopback HTTP `GET /search` now reject caller-supplied
   `in:` scopes outside `agent_scoped_roots`, compose the configured roots in,
