@@ -1658,7 +1658,7 @@ pub async fn run_doctor_action(
             // A fresh crawl restarts the watcher at its end, and re-reads
             // anything that changed while it was down.
             if let Some(daemon) = state.daemon.as_ref() {
-                daemon.rescan()?;
+                daemon.rebuild_index()?;
                 return Ok(
                     "Restarting indexing; the watcher comes back when the scan finishes."
                         .to_string(),

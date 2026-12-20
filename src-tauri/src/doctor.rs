@@ -1084,24 +1084,29 @@ fn check_external_extractors(
 pub fn run(state: &AppState) -> DoctorReport {
     let config_dir = KensakuConfig::config_dir();
 
-    let nodes = state.indexer.metadata.read().len();
-    let content_docs = state
+    let mut nodes = state.indexer.metadata.read().len();
+    let mut content_docs = state
         .indexer
         .content_index
         .read()
         .as_ref()
         .map(|index| index.num_docs())
         .unwrap_or(0);
-    let units = state.indexer.unit_store.read().len();
-    // In daemon mode the in-process manager is a read-only snapshot whose
-    // crawl/watcher flags are always false. Ask the daemon that owns the scan.
-    let (watcher_ok, crawling) = match state.daemon.as_ref() {
-        Some(daemon) => match daemon.health_flags() {
-            Ok(flags) => (flags.watcher_ok, flags.crawling),
-            Err(_) => (state.indexer.watcher_ok(), state.indexer.is_crawling()),
-        },
-        None => (state.indexer.watcher_ok(), state.indexer.is_crawling()),
-    };
+    let mut units = state.indexer.unit_store.read().len();
+    let mut watcher_ok = state.indexer.watcher_ok();
+    let mut crawling = state.indexer.is_crawling();
+    // In daemon mode the in-process manager is a read-only startup snapshot:
+    // its crawl/watcher flags are always false and its counts never update
+    // after a daemon crawl or rebuild. Ask the owner for the live values.
+    if let Some(daemon) = state.daemon.as_ref()
+        && let Ok(flags) = daemon.health_flags()
+    {
+        watcher_ok = flags.watcher_ok;
+        crawling = flags.crawling;
+        nodes = flags.nodes;
+        content_docs = flags.content_docs;
+        units = flags.units;
+    }
 
     let mut checks = vec![
         check_config_dir_writable(),
