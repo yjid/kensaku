@@ -381,11 +381,26 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                 // would either use stale watched dirs or, worse, the default
                 // pre-setup roots if setup finished while the daemon was up.
                 let _ = manager.apply_config(KensakuConfig::load());
-                // A cancelled first scan may still be finishing its last
-                // files; starting now would hit the running gate and do
-                // nothing, so wait for it to end.
-                manager.start_indexing_when_idle();
-                Ok(json!({"started": true}))
+                // If the content index could not be opened at startup, a
+                // plain rescan returns success without ever starting; rebuild
+                // to reopen it. Otherwise keep the existing index and just
+                // crawl/watcher-restart non-destructively.
+                let index_writable = manager
+                    .content_index
+                    .read()
+                    .as_ref()
+                    .is_some_and(|index| index.is_writable());
+                if index_writable {
+                    // A cancelled first scan may still be finishing its last
+                    // files; starting now would hit the running gate and do
+                    // nothing, so wait for it to end.
+                    manager.start_indexing_when_idle();
+                    Ok(json!({"started": true}))
+                } else {
+                    Arc::clone(manager)
+                        .rebuild_all()
+                        .map(|()| json!({"started": true}))
+                }
             }
             "cancel_setup_scan" => manager.cancel_setup_scan().map(|()| json!({"ok": true})),
             "search" => {

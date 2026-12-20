@@ -1656,15 +1656,27 @@ pub async fn run_doctor_action(
         }
         "restart-watcher" => {
             // A fresh crawl restarts the watcher at its end, and re-reads
-            // anything that changed while it was down.
+            // anything that changed while it was down. Keep the existing
+            // index (including entries for disconnected drives) on the normal
+            // path; only rebuild when the content index itself is missing.
             if let Some(daemon) = state.daemon.as_ref() {
-                daemon.rebuild_index()?;
+                daemon.rescan()?;
                 return Ok(
                     "Restarting indexing; the watcher comes back when the scan finishes."
                         .to_string(),
                 );
             }
-            state.indexer.clone().rebuild_all()?;
+            let index_writable = state
+                .indexer
+                .content_index
+                .read()
+                .as_ref()
+                .is_some_and(|index| index.is_writable());
+            if index_writable {
+                state.indexer.start_indexing_when_idle();
+            } else {
+                state.indexer.clone().rebuild_all()?;
+            }
             Ok("Restarting indexing; the watcher comes back when the scan finishes.".to_string())
         }
         "reindex" => {

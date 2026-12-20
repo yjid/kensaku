@@ -694,6 +694,15 @@ fn check_watched_folders(state: &AppState) -> DoctorCheck {
     )
 }
 
+fn daemon_state_unavailable(id: &str, label: &str, error: &str) -> DoctorCheck {
+    warn(
+        id,
+        label,
+        format!("Could not read live daemon state: {error}"),
+        Some("Restart the Kensaku daemon, then refresh Health.".to_string()),
+    )
+}
+
 fn check_watcher(watcher_ok: bool, crawling: bool) -> DoctorCheck {
     const ID: &str = "watcher";
     const LABEL: &str = "File watcher";
@@ -1097,16 +1106,34 @@ pub fn run(state: &AppState) -> DoctorReport {
     let mut crawling = state.indexer.is_crawling();
     // In daemon mode the in-process manager is a read-only startup snapshot:
     // its crawl/watcher flags are always false and its counts never update
-    // after a daemon crawl or rebuild. Ask the owner for the live values.
-    if let Some(daemon) = state.daemon.as_ref()
-        && let Ok(flags) = daemon.health_flags()
-    {
-        watcher_ok = flags.watcher_ok;
-        crawling = flags.crawling;
-        nodes = flags.nodes;
-        content_docs = flags.content_docs;
-        units = flags.units;
+    // after a daemon crawl or rebuild. Ask the owner for the live values. If
+    // the live state is unavailable, report that instead of diagnosing from
+    // the stale snapshot (which would show a false zero-units warning during a
+    // daemon scan).
+    let mut daemon_state_error: Option<String> = None;
+    if let Some(daemon) = state.daemon.as_ref() {
+        match daemon.health_flags() {
+            Ok(flags) => {
+                watcher_ok = flags.watcher_ok;
+                crawling = flags.crawling;
+                if let Some(counts) = flags.counts {
+                    nodes = counts.nodes;
+                    content_docs = counts.content_docs;
+                    units = counts.units;
+                }
+            }
+            Err(error) => daemon_state_error = Some(error),
+        }
     }
+
+    let semantic_check = match daemon_state_error.as_deref() {
+        Some(error) => daemon_state_unavailable("semantic_index", "Semantic index", error),
+        None => check_semantic_index(units, content_docs, nodes, crawling),
+    };
+    let watcher_check = match daemon_state_error.as_deref() {
+        Some(error) => daemon_state_unavailable("watcher", "File watcher", error),
+        None => check_watcher(watcher_ok, crawling),
+    };
 
     let mut checks = vec![
         check_config_dir_writable(),
@@ -1116,9 +1143,9 @@ pub fn run(state: &AppState) -> DoctorReport {
         check_metadata_db(&config_dir),
         check_full_text_index(nodes),
         check_last_crawl(),
-        check_semantic_index(units, content_docs, nodes, crawling),
+        semantic_check,
         check_watched_folders(state),
-        check_watcher(watcher_ok, crawling),
+        watcher_check,
         check_external_extractors(
             &state.indexer.config.read().extractors,
             &external::recent_failures(),

@@ -223,10 +223,29 @@ mod tests {
         .expect("valid health response");
         assert!(parsed.watcher_ok);
         assert!(!parsed.crawling);
-        assert_eq!(parsed.nodes, 15);
-        assert_eq!(parsed.content_docs, 9);
-        assert_eq!(parsed.units, 40);
-        assert!(parse_health_flags(&serde_json::json!({"watcher_ok": true})).is_err());
+        let counts = parsed.counts.expect("index counts");
+        assert_eq!(counts.nodes, 15);
+        assert_eq!(counts.content_docs, 9);
+        assert_eq!(counts.units, 40);
+
+        // The daemon's error arm still reports live flags without `state`;
+        // keep those flags and treat counts as unknown instead of discarding
+        // the whole response.
+        let flags_only = parse_health_flags(&serde_json::json!({
+            "watcher_ok": true,
+            "crawling": true,
+        }))
+        .expect("flags without counts");
+        assert!(flags_only.watcher_ok);
+        assert!(flags_only.crawling);
+        assert!(flags_only.counts.is_none());
+
+        // A pre-PR daemon cannot report live crawl state; make that distinct
+        // from a malformed response so Health can say the state is unavailable.
+        let err = parse_health_flags(&serde_json::json!({"watcher_ok": true}))
+            .expect_err("missing crawling");
+        assert!(err.contains("live scan state"), "got: {err}");
+        assert!(parse_health_flags(&serde_json::json!({"crawling": false})).is_err());
     }
 }
 
@@ -255,16 +274,25 @@ fn no_daemon_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
 }
 
-/// Live crawl/watcher flags and index counts reported by the daemon's
-/// `health` RPC. The GUI's read-only manager is a startup snapshot, so its
-/// own counts can go stale after a daemon crawl or rebuild.
+/// Index counts reported by the daemon's `health` RPC. The GUI's read-only
+/// manager is a startup snapshot, so its own counts can go stale after a
+/// daemon crawl or rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonIndexCounts {
+    pub nodes: usize,
+    pub content_docs: u64,
+    pub units: usize,
+}
+
+/// Live crawl/watcher flags and optional index counts reported by the
+/// daemon's `health` RPC. Counts are absent when `state_json()` failed (the
+/// daemon still reports its live flags) so the doctor can use the flags
+/// without treating missing counts as zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DaemonHealth {
     pub watcher_ok: bool,
     pub crawling: bool,
-    pub nodes: usize,
-    pub content_docs: u64,
-    pub units: usize,
+    pub counts: Option<DaemonIndexCounts>,
 }
 
 fn parse_health_flags(value: &Value) -> Result<DaemonHealth, String> {
@@ -275,27 +303,27 @@ fn parse_health_flags(value: &Value) -> Result<DaemonHealth, String> {
     let crawling = value
         .get("crawling")
         .and_then(Value::as_bool)
-        .ok_or_else(|| "invalid health response: missing crawling".to_string())?;
-    let state = value
-        .get("state")
-        .ok_or_else(|| "invalid health response: missing state".to_string())?;
-    let count = |key: &str| {
-        state
-            .get(key)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("invalid health response: missing state.{key}"))
-    };
-    let files = count("files")?;
-    let dirs = count("dirs")?;
-    let nodes = usize::try_from(files.saturating_add(dirs)).unwrap_or(usize::MAX);
-    let content_docs = count("content_docs")?;
-    let units = usize::try_from(count("semantic_units")?).unwrap_or(usize::MAX);
+        .ok_or_else(|| {
+            "daemon does not report live scan state (missing crawling); restart the daemon"
+                .to_string()
+        })?;
+    let counts = value.get("state").and_then(|state| {
+        let count = |key: &str| state.get(key).and_then(Value::as_u64);
+        let files = count("files")?;
+        let dirs = count("dirs")?;
+        let nodes = usize::try_from(files.saturating_add(dirs)).unwrap_or(usize::MAX);
+        let content_docs = count("content_docs")?;
+        let units = usize::try_from(count("semantic_units")?).unwrap_or(usize::MAX);
+        Some(DaemonIndexCounts {
+            nodes,
+            content_docs,
+            units,
+        })
+    });
     Ok(DaemonHealth {
         watcher_ok,
         crawling,
-        nodes,
-        content_docs,
-        units,
+        counts,
     })
 }
 
