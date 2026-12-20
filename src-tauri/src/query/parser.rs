@@ -455,7 +455,7 @@ pub fn parse_query(
     }
 }
 
-fn is_directory_like(s: &str) -> bool {
+pub(crate) fn is_directory_like(s: &str) -> bool {
     s.ends_with('/') || s.ends_with('\\') || s.starts_with("~/") || s.starts_with("./")
 }
 

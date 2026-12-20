@@ -55,8 +55,8 @@ runs:
         echo "1985891ec5884ea2e3448e506bd6f240b083c67c7a957f26cba6eb8f60f72c28  $dmg" | shasum -a 256 -c -
         # hdiutil refuses to attach this image on the hosted runner
         # ("attach canceled"), so unpack the dmg with 7-Zip instead.
-        # Pin the extractor archive too: this step runs in the release bundle
-        # job, where the updater signing key is present.
+        # Pin the extractor archive too: this step runs during release builds
+        # and extracts a freshly downloaded binary.
         seven="$RUNNER_TEMP/7z"
         mkdir -p "$seven"
         archive="$RUNNER_TEMP/7z.tar.xz"

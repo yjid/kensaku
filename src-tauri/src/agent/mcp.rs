@@ -604,6 +604,12 @@ fn run_search(
         modified_after.as_deref(),
         mode == "exhaustive",
     );
+    // `ext` and `modified_after` are interpolated into the query string, so
+    // validate the final composed query as well: they must not be able to
+    // inject another scope or operator.
+    policy
+        .validate_query_scope(&composed)
+        .map_err(ToolFailure::Invalid)?;
 
     let response = session
         .search_page(&composed, page_size, offset)
@@ -726,6 +732,9 @@ fn run_search_keyset(
         modified_after.as_deref(),
         true,
     );
+    policy
+        .validate_query_scope(&composed)
+        .map_err(ToolFailure::Invalid)?;
 
     let mut response = session
         .search_page_after(&composed, page_size, start_after)

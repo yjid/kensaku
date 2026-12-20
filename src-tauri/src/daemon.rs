@@ -294,7 +294,7 @@ impl DaemonClient {
         snippets: bool,
     ) -> Result<crate::search::SearchResponse, String> {
         let value = request(
-            "search",
+            "search_full",
             serde_json::json!({
                 "query": query,
                 "limit": limit,
@@ -305,7 +305,8 @@ impl DaemonClient {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
-    /// Keyset-paginated exhaustive search past the 10k cap (agent surfaces).
+    /// Keyset-paginated exhaustive search past the 10k cap for trusted GUI
+    /// callers.
     pub fn search_page_after(
         &self,
         query: String,
@@ -313,7 +314,7 @@ impl DaemonClient {
         start_after: &str,
     ) -> Result<crate::search::SearchResponse, String> {
         let value = request(
-            "search",
+            "search_full",
             serde_json::json!({
                 "query": query,
                 "limit": limit,
@@ -332,13 +333,24 @@ impl DaemonClient {
         query: &str,
     ) -> Result<Vec<crate::commands::SnippetDto>, String> {
         let value = request(
-            "get_snippets",
+            "get_snippets_full",
             serde_json::json!({
                 "paths": paths,
                 "query": query,
             }),
         )?;
         serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    /// Whether `path` is part of the daemon's live index. Used by the GUI's
+    /// file opener so a read-only startup snapshot cannot reject files the
+    /// daemon indexed later.
+    pub fn contains_path(&self, path: &str) -> Result<bool, String> {
+        let value = request("contains_path", serde_json::json!({ "path": path }))?;
+        value
+            .get("indexed")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "invalid contains_path response".to_string())
     }
 
     pub fn read_snippet(

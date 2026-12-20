@@ -991,6 +991,16 @@ mod tests {
         );
         assert!(payload.get("results").is_none());
 
+        // A leading directory-looking word is implicit scope syntax, not text.
+        let implicit = format!("{}{} needle", private.display(), std::path::MAIN_SEPARATOR);
+        let response = handle_rest_search(&rest_search_request(&implicit), &state);
+        let payload: Value = serde_json::from_slice(&response.body).unwrap();
+        let error = payload["error"].as_str().unwrap();
+        assert!(
+            error.contains("outside the configured agent scope"),
+            "implicit directory scope must be rejected, got: {error}"
+        );
+
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

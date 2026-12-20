@@ -117,9 +117,22 @@ impl HeadlessIndex {
         })
     }
 
-    /// Runs a query against the loaded index.
+    /// Runs a query against the loaded index for the CLI surface.
+    ///
+    /// The CLI is an agent-facing transport, so the configured agent scope
+    /// applies whether the query runs through the daemon or falls back to the
+    /// local read-only index.
     pub fn search(&self, query: &str, limit: usize) -> Result<SearchResponse, String> {
-        self.search_page(query, limit, 0)
+        let policy = AgentPolicy {
+            roots: self.config.agent_scoped_roots.clone(),
+            excluded_extensions: self.config.excluded_extensions.clone(),
+        };
+        let query = policy.scope_query(query)?;
+        let mut response = self.search_page(&query, limit, 0)?;
+        response
+            .results
+            .retain(|result| policy.path_allowed(&result.path));
+        Ok(response)
     }
 
     /// Runs a query with a stable result offset (MCP pagination).
@@ -567,32 +580,47 @@ pub struct AgentPolicy {
 }
 
 impl AgentPolicy {
-    /// Rejects caller-supplied `in:` scopes that could widen the agent scope.
+    /// Rejects caller-supplied query scopes that could widen the agent scope.
     ///
     /// The parser ORs every include scope together, so a caller query such as
     /// `in:"/etc"` plus the roots appended by [`compose_query_scoped`] searched
-    /// both `/etc` and the roots. When roots are configured, every caller
-    /// include must be inside one of them. Negated scopes are allowed because
-    /// they only narrow the result set.
+    /// both `/etc` and the roots. It also treats a leading directory-looking
+    /// word (`private/`, `~/`, `./`) as an implicit include scope. When roots
+    /// are configured, every caller include must be inside one of them.
+    /// Negated scopes are allowed because they only narrow the result set.
     pub fn validate_query_scope(&self, raw_query: &str) -> Result<(), String> {
         if self.roots.is_empty() {
             return Ok(());
         }
-        for token in crate::query::lexer::tokenize(raw_query) {
-            if let crate::query::lexer::Token::KeyValue {
-                negated: false,
-                key,
-                value,
-                ..
-            } = token
-                && key.eq_ignore_ascii_case("in")
-                && !self
-                    .roots
-                    .iter()
-                    .any(|root| scope_contains(root, value.trim()))
+        for (index, token) in crate::query::lexer::tokenize(raw_query)
+            .into_iter()
+            .enumerate()
+        {
+            let scope = match token {
+                crate::query::lexer::Token::KeyValue {
+                    negated: false,
+                    key,
+                    value,
+                    ..
+                } if key.eq_ignore_ascii_case("in") => Some(value),
+                crate::query::lexer::Token::Word(value)
+                    if index == 0 && crate::query::parser::is_directory_like(&value) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            };
+            let Some(value) = scope else {
+                continue;
+            };
+            if !self
+                .roots
+                .iter()
+                .any(|root| scope_contains(root, value.trim()))
             {
                 return Err(format!(
-                    "query scope 'in:{value}' is outside the configured agent scope; use the 'path' parameter instead"
+                    "query scope '{}' is outside the configured agent scope; use the 'path' parameter instead",
+                    value.trim()
                 ));
             }
         }
@@ -1235,6 +1263,17 @@ mod scope_tests {
 
         // Negated scopes only narrow, so they stay allowed.
         assert!(policy.validate_query_scope("x -in:\"/etc\"").is_ok());
+
+        // A leading directory-looking word is an implicit include scope in the
+        // parser, so it cannot escape the configured roots either.
+        assert!(policy.validate_query_scope("elsewhere/ x").is_err());
+        assert!(policy.scope_query("elsewhere/ x").is_err());
+        let inside_dir = format!("{inside}{}", std::path::MAIN_SEPARATOR);
+        assert!(
+            policy
+                .validate_query_scope(&format!("{inside_dir} x"))
+                .is_ok()
+        );
     }
 
     #[test]

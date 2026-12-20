@@ -210,11 +210,26 @@ fn agent_policy(manager: &Arc<IndexerManager>) -> kensaku_lib::agent::AgentPolic
     }
 }
 
-/// Paths from a snippet batch that the agent policy permits and that are
-/// actually indexed. Denied entries are dropped, so a batch fails closed.
-fn allowed_snippet_paths(manager: &Arc<IndexerManager>, paths: Vec<String>) -> Vec<String> {
-    let policy = agent_policy(manager);
-    kensaku_lib::agent::filter_agent_read_paths(&policy.roots, &policy.excluded_extensions, paths)
+/// Paths from a snippet batch that the caller may read and that are actually
+/// indexed. Agent callers also get the scope and credential denylist applied;
+/// the trusted GUI path still requires index membership but not the agent
+/// restriction. Denied entries are dropped, so a batch fails closed.
+fn allowed_snippet_paths(
+    manager: &Arc<IndexerManager>,
+    paths: Vec<String>,
+    enforce_agent_scope: bool,
+) -> Vec<String> {
+    let paths = if enforce_agent_scope {
+        let policy = agent_policy(manager);
+        kensaku_lib::agent::filter_agent_read_paths(
+            &policy.roots,
+            &policy.excluded_extensions,
+            paths,
+        )
+    } else {
+        paths
+    };
+    paths
         .into_iter()
         .filter(|path| is_indexed(manager, path))
         .collect()
@@ -383,7 +398,7 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                 Ok(json!({"started": true}))
             }
             "cancel_setup_scan" => manager.cancel_setup_scan().map(|()| json!({"ok": true})),
-            "search" => {
+            "search" | "search_full" => {
                 let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
                 let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -391,23 +406,32 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     .get("snippets")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let policy = agent_policy(manager);
-                policy.scope_query(query).and_then(|query| {
-                    let response = if let Some(start_after) =
+                // `search` is the agent-facing RPC and enforces the configured
+                // scope. The GUI owns the full index and asks for `search_full`
+                // explicitly; an agent root limit must never hide the user's
+                // own files from the app.
+                let policy = (method == "search").then(|| agent_policy(manager));
+                let query = match policy.as_ref() {
+                    Some(policy) => policy.scope_query(query),
+                    None => Ok(query.to_string()),
+                };
+                query.and_then(|query| {
+                    let mut response = if let Some(start_after) =
                         params.get("start_after").and_then(|v| v.as_str())
                     {
                         manager.search_page_after(&query, limit, start_after, with_snippets)
                     } else {
                         manager.search_page(&query, limit, offset, with_snippets)
                     }?;
-                    let mut response = response;
-                    response
-                        .results
-                        .retain(|result| policy.path_allowed(&result.path));
+                    if let Some(policy) = policy.as_ref() {
+                        response
+                            .results
+                            .retain(|result| policy.path_allowed(&result.path));
+                    }
                     serde_json::to_value(response).map_err(|e| e.to_string())
                 })
             }
-            "get_snippets" => {
+            "get_snippets" | "get_snippets_full" => {
                 let paths: Vec<String> = params
                     .get("paths")
                     .and_then(|v| v.as_array())
@@ -419,7 +443,7 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     })
                     .unwrap_or_default();
                 let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let paths = allowed_snippet_paths(manager, paths);
+                let paths = allowed_snippet_paths(manager, paths, method == "get_snippets");
                 serde_json::to_value(kensaku_lib::commands::compute_snippets(paths, query))
                     .map_err(|e| e.to_string())
             }

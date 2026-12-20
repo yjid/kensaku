@@ -581,7 +581,12 @@ pub async fn open_file(path: String, state: State<'_, AppState>) -> Result<(), S
     // The webview may only ask the OS opener for files the user actually has
     // in the index; otherwise an injected path could launch an executable or
     // installer outside the watched folders.
-    let indexed = {
+    let indexed = if let Some(daemon) = state.daemon.as_ref() {
+        // In daemon mode this process only has a startup snapshot of the
+        // metadata. Ask the process that owns the index so files indexed
+        // after launch can still be opened.
+        daemon.contains_path(&path)?
+    } else {
         let metadata = state.indexer.metadata.read();
         metadata.get(requested).is_some()
             || std::fs::canonicalize(requested)
