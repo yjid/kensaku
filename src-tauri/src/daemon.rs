@@ -207,6 +207,18 @@ mod tests {
         assert!(!no_daemon_requested(Some(std::ffi::OsStr::new(""))));
         assert!(no_daemon_requested(Some(std::ffi::OsStr::new("1"))));
     }
+
+    #[test]
+    fn health_flags_require_both_live_fields() {
+        let parsed = parse_health_flags(&serde_json::json!({
+            "watcher_ok": true,
+            "crawling": false,
+        }))
+        .expect("valid health response");
+        assert!(parsed.watcher_ok);
+        assert!(!parsed.crawling);
+        assert!(parse_health_flags(&serde_json::json!({"watcher_ok": true})).is_err());
+    }
 }
 
 /// Whether the GUI may spawn its own helper daemon for `os`.
@@ -232,6 +244,28 @@ fn daemon_spawn_allowed() -> bool {
 #[cfg(unix)]
 fn no_daemon_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
+}
+
+/// Live crawl/watcher flags reported by the daemon's `health` RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonHealth {
+    pub watcher_ok: bool,
+    pub crawling: bool,
+}
+
+fn parse_health_flags(value: &Value) -> Result<DaemonHealth, String> {
+    let watcher_ok = value
+        .get("watcher_ok")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "invalid health response: missing watcher_ok".to_string())?;
+    let crawling = value
+        .get("crawling")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "invalid health response: missing crawling".to_string())?;
+    Ok(DaemonHealth {
+        watcher_ok,
+        crawling,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -421,6 +455,14 @@ impl DaemonClient {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
+    /// Live watcher/crawl flags from the daemon. The read-only GUI indexer
+    /// always reports `is_crawling == false` and `watcher_ok == false`, so
+    /// health checks must ask the process that owns the crawl.
+    pub fn health_flags(&self) -> Result<DaemonHealth, String> {
+        let value = request("health", serde_json::json!({}))?;
+        parse_health_flags(&value)
+    }
+
     pub fn get_config(&self) -> Result<KensakuConfig, String> {
         let value = request("get_config", serde_json::json!({}))?;
         serde_json::from_value(value).map_err(|e| e.to_string())
@@ -433,6 +475,14 @@ impl DaemonClient {
 
     pub fn reindex(&self) -> Result<(), String> {
         request("reindex", serde_json::json!({}))?;
+        Ok(())
+    }
+
+    /// Full in-place rebuild performed by the daemon that owns the index.
+    /// Unlike the MCP `reindex` RPC this is the GUI's explicit rebuild action,
+    /// so it is not gated on `mcp_allow_reindex`.
+    pub fn rebuild_index(&self) -> Result<(), String> {
+        request("rebuild", serde_json::json!({}))?;
         Ok(())
     }
 

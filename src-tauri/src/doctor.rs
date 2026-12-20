@@ -694,11 +694,11 @@ fn check_watched_folders(state: &AppState) -> DoctorCheck {
     )
 }
 
-fn check_watcher(state: &AppState) -> DoctorCheck {
+fn check_watcher(watcher_ok: bool, crawling: bool) -> DoctorCheck {
     const ID: &str = "watcher";
     const LABEL: &str = "File watcher";
 
-    if state.indexer.watcher_ok() {
+    if watcher_ok {
         return ok(ID, LABEL, "Live filesystem watcher is running.".to_string());
     }
 
@@ -706,7 +706,7 @@ fn check_watcher(state: &AppState) -> DoctorCheck {
     // so this state is expected while a scan runs. Reporting it as a warning
     // meant every Health check taken during the launch scan looked broken, and
     // the suggested fix (reindex) would restart what was about to start anyway.
-    if state.indexer.is_crawling() {
+    if crawling {
         return ok(
             ID,
             LABEL,
@@ -1093,7 +1093,15 @@ pub fn run(state: &AppState) -> DoctorReport {
         .map(|index| index.num_docs())
         .unwrap_or(0);
     let units = state.indexer.unit_store.read().len();
-    let crawling = state.indexer.is_crawling();
+    // In daemon mode the in-process manager is a read-only snapshot whose
+    // crawl/watcher flags are always false. Ask the daemon that owns the scan.
+    let (watcher_ok, crawling) = match state.daemon.as_ref() {
+        Some(daemon) => match daemon.health_flags() {
+            Ok(flags) => (flags.watcher_ok, flags.crawling),
+            Err(_) => (state.indexer.watcher_ok(), state.indexer.is_crawling()),
+        },
+        None => (state.indexer.watcher_ok(), state.indexer.is_crawling()),
+    };
 
     let mut checks = vec![
         check_config_dir_writable(),
@@ -1105,7 +1113,7 @@ pub fn run(state: &AppState) -> DoctorReport {
         check_last_crawl(),
         check_semantic_index(units, content_docs, nodes, crawling),
         check_watched_folders(state),
-        check_watcher(state),
+        check_watcher(watcher_ok, crawling),
         check_external_extractors(
             &state.indexer.config.read().extractors,
             &external::recent_failures(),
@@ -1340,6 +1348,25 @@ mod tests {
         let fix = check.fix.expect("fix text");
         assert!(!fix.contains("model files"), "misleading fix: {fix}");
         assert!(check.action.is_none());
+    }
+
+    #[test]
+    fn watcher_check_accepts_daemon_crawl_state() {
+        let running = check_watcher(true, false);
+        assert_eq!(running.status, "ok");
+        assert!(running.action.is_none());
+
+        let scanning = check_watcher(false, true);
+        assert_eq!(scanning.status, "ok");
+        assert!(scanning.fix.is_none());
+        assert!(scanning.action.is_none());
+
+        let stopped = check_watcher(false, false);
+        assert_eq!(stopped.status, "warn");
+        assert_eq!(
+            stopped.action.map(|action| action.kind),
+            Some("restart-watcher".to_string())
+        );
     }
 
     #[test]

@@ -18,7 +18,8 @@ versioning: [SemVer](https://semver.org/).
   (#270). When semantic units are still zero it now reports whether files or
   content documents are missing, stays quiet while a scan is in progress, and
   offers a rebuild action when indexed content exists but has not produced
-  units.
+  units. In daemon mode the live scan state and rebuild/rescan actions are
+  routed through the daemon, so the check stays accurate and the buttons work.
 - **One unreadable folder no longer stops live updates for the folders after
   it** (#265). On Linux the watcher stopped registering directories at the
   first one it could not open, such as a Docker bind mount owned by another

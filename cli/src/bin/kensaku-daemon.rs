@@ -267,6 +267,7 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     "protocol_version": 1,
                     "pid": std::process::id(),
                     "watcher_ok": manager.watcher_ok(),
+                    "crawling": manager.is_crawling(),
                     "db": true,
                     "index": state["content_index_ready"].as_bool().unwrap_or(false),
                     "model": state["active_model_id"].as_u64().is_some(),
@@ -278,6 +279,7 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     "protocol_version": 1,
                     "pid": std::process::id(),
                     "watcher_ok": manager.watcher_ok(),
+                    "crawling": manager.is_crawling(),
                     "db": false,
                     "index": false,
                     "model": false,
@@ -365,6 +367,9 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     Ok(json!({"started": true}))
                 }
             }
+            "rebuild" => Arc::clone(manager)
+                .rebuild_all()
+                .map(|()| json!({"started": true})),
             "rescan" => {
                 // GUI-initiated re-scan of the watched folders. Unlike the
                 // MCP `reindex` tool this is not gated on

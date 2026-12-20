@@ -1657,19 +1657,20 @@ pub async fn run_doctor_action(
         "restart-watcher" => {
             // A fresh crawl restarts the watcher at its end, and re-reads
             // anything that changed while it was down.
-            if state.daemon.is_some() {
-                return Err(
-                    "The index is owned by the Kensaku daemon. Restart it instead.".to_string(),
+            if let Some(daemon) = state.daemon.as_ref() {
+                daemon.rescan()?;
+                return Ok(
+                    "Restarting indexing; the watcher comes back when the scan finishes."
+                        .to_string(),
                 );
             }
             state.indexer.clone().rebuild_all()?;
             Ok("Restarting indexing; the watcher comes back when the scan finishes.".to_string())
         }
         "reindex" => {
-            if state.daemon.is_some() {
-                return Err(
-                    "The index is owned by the Kensaku daemon. Restart it instead.".to_string(),
-                );
+            if let Some(daemon) = state.daemon.as_ref() {
+                daemon.rebuild_index()?;
+                return Ok("Rebuilding the index.".to_string());
             }
             state.indexer.clone().rebuild_all()?;
             Ok("Rebuilding the index.".to_string())
@@ -1727,12 +1728,10 @@ pub async fn reset_all(
 
 #[tauri::command]
 pub async fn rebuild_index(state: State<'_, AppState>) -> Result<(), String> {
-    // In daemon mode this window is a read-only client; the daemon owns the
-    // stores and there is no safe way to wipe them from here.
-    if state.daemon.is_some() {
-        return Err(
-            "The index is owned by the Kensaku daemon. Stop the daemon, then rebuild.".to_string(),
-        );
+    // In daemon mode this window is a read-only client. Ask the process that
+    // owns the stores to wipe and rebuild them in place.
+    if let Some(daemon) = state.daemon.as_ref() {
+        return daemon.rebuild_index();
     }
     state.indexer.clone().rebuild_all()
 }
