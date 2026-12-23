@@ -14,6 +14,10 @@ versioning: [SemVer](https://semver.org/).
   settings and index across `scoop update`.
 
 ### Fixed
+- **A category chip no longer opens an empty list when it shows a count**
+  (#263). Counts cover every match but rows load a page at a time, so a match
+  past the first page was counted and never shown. Picking such a category now
+  loads further pages until there is something to show.
 - **One unreadable folder no longer stops live updates for the folders after
   it** (#265). On Linux the watcher stopped registering directories at the
   first one it could not open, such as a Docker bind mount owned by another

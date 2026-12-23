@@ -259,6 +259,12 @@ function App() {
   /* The query the rows on screen were produced for. Kept apart from `query`
      so a keypress during the debounce window cannot act on a stale row. */
   const resultsQueryRef = useRef("");
+  /** Sort that produced the rows, so a page is never fetched against them
+   *  under a different one. */
+  const resultsSortRef = useRef("");
+  /** Bumped when the rows are replaced or cleared, so a page requested against
+   *  the old list is never appended to the new one. */
+  const resultsGenRef = useRef(0);
   /** Query at the time the current effect run scheduled its requests —
    *  snippet merges are discarded if the user has typed since. */
   const queryRef = useRef(query);
@@ -369,6 +375,7 @@ function App() {
     const trimmed = query.trim();
     if (trimmed === "") {
       resultsQueryRef.current = "";
+      resultsGenRef.current += 1;
       setResults([]);
       setActiveFilters([]);
       setHints([]);
@@ -381,6 +388,7 @@ function App() {
 
     if (query.trim().startsWith("/")) {
       resultsQueryRef.current = "";
+      resultsGenRef.current += 1;
       setResults([]);
       setActiveFilters([]);
       setHints([]);
@@ -420,6 +428,8 @@ function App() {
             }
           }
           resultsQueryRef.current = query.trim();
+          resultsSortRef.current = sort;
+          resultsGenRef.current += 1;
           setResults(merged);
           setTotal(res.total ?? merged.length);
           setActiveFilters(res.active_filters);
@@ -564,28 +574,39 @@ function App() {
   const pageKey = `${query}\u0000${sort}`;
   const [exhaustedKey, setExhaustedKey] = useState<string | null>(null);
   const loadingRef = useRef(false);
-  const resultsLenRef = useRef(0);
-  resultsLenRef.current = results.length;
+  const loadedRef = useRef(results);
+  loadedRef.current = results;
+
+  /* False while the rows still belong to the previous query or sort, or after
+     the search that should have replaced them failed. */
+  const rowsAreCurrent =
+    resultsQueryRef.current === query.trim() && resultsSortRef.current === sort;
 
   const loadMore = useCallback(async () => {
     if (loadingRef.current || !query.trim() || exhaustedKey === pageKey) return;
+    // The offset is the number of loaded rows, so they have to be this list's.
+    if (resultsQueryRef.current !== query.trim() || resultsSortRef.current !== sort) return;
     loadingRef.current = true;
     setLoadingMore(true);
     const requestKey = pageKey;
+    const requestGen = resultsGenRef.current;
     try {
-      const offset = resultsLenRef.current;
+      const offset = loadedRef.current.length;
       const res = await invoke<SearchResponse>("search", { query: query.trim(), sort, offset });
-      // Discard a page for a query the user has already left.
-      if (queryRef.current !== query) return;
-      let added = 0;
+      // Discard a page for a query the user has left or a list that has since
+      // been replaced.
+      if (queryRef.current !== query || resultsGenRef.current !== requestGen) return;
+      // Counted here: React may run a state updater after this function
+      // moves on, so a count taken inside one can still read zero.
+      const loaded = new Set(loadedRef.current.map((r) => r.path));
+      const added = res.results.filter((r) => !loaded.has(r.path)).length;
       setResults((prev) => {
         const seen = new Set(prev.map((r) => r.path));
         const fresh = res.results.filter((r) => !seen.has(r.path));
-        added = fresh.length;
         return fresh.length ? [...prev, ...fresh] : prev;
       });
       setTotal(res.total ?? 0);
-      if (added === 0 || res.results.length === 0) setExhaustedKey(requestKey);
+      if (added === 0) setExhaustedKey(requestKey);
     } catch (err) {
       console.error("Load more error:", err);
       setExhaustedKey(requestKey);
@@ -864,6 +885,25 @@ function App() {
       }),
     [results, facetInclude, facetExclude],
   );
+  /* Chip counts cover every match, but rows arrive a page at a time. When the
+     chips filter out everything loaded so far there is no grid left to scroll,
+     so fetch the next page here until a row shows up or pages run out. Only
+     when the counts promise a row: otherwise paging could never find one. */
+  const chipsHaveMatch = Object.entries(facets?.types ?? {}).some(
+    ([id, count]) =>
+      count > 0 && !facetExclude.has(id) && (facetInclude.size === 0 || facetInclude.has(id)),
+  );
+  const filterPending =
+    rowsAreCurrent &&
+    chipsHaveMatch &&
+    results.length > 0 &&
+    displayResults.length === 0 &&
+    results.length < total &&
+    exhaustedKey !== pageKey;
+  useEffect(() => {
+    if (!filterPending || loadingMore) return;
+    loadMore();
+  }, [filterPending, loadingMore, results, query, sort, loadMore]);
   // The list keyboard navigation operates over — search results while a query
   // is typed, otherwise the home screen's recent tiles. Home items are shaped
   // as search results (no snippet, FileName match) so preview, details and
@@ -1281,7 +1321,7 @@ function App() {
 
   const isCommandMode = query.trim().startsWith("/");
 
-  const noResults = hasQuery && !isCommandMode && displayResults.length === 0;
+  const noResults = hasQuery && !isCommandMode && displayResults.length === 0 && !filterPending;
 
   return (
     <div
@@ -1532,7 +1572,7 @@ function App() {
                       list={view === "list"}
                       insetTop={barHeight}
                       selectedIndex={selectedIndex}
-                      hasMore={results.length < total && exhaustedKey !== pageKey}
+                      hasMore={rowsAreCurrent && results.length < total && exhaustedKey !== pageKey}
                       loading={loadingMore}
                       onNearEnd={loadMore}
                       onColumns={(cols) => {

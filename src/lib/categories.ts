@@ -11,7 +11,7 @@ export type Category =
   | "archive"
   | "file";
 
-const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tiff", "heic", "avif"]);
+const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tiff", "tif", "heic", "avif"]);
 const DOC_EXT = new Set([
   "pdf", "md", "markdown", "txt", "doc", "docx", "ppt", "pptx", "odp", "key", /* docs+slides */
   "xls", "xlsx", "csv", "tsv", "ods", "numbers" /* sheets */,
