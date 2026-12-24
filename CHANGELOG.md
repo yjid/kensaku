@@ -33,6 +33,10 @@ versioning: [SemVer](https://semver.org/).
 - **Release and CI hardening.** The macOS ONNX Runtime extraction step verifies
   the 7-Zip archive checksum, the updater signing key is only exposed to the
   bundling/signing steps, and all GitHub Actions are pinned to commit SHAs.
+- **Launcher mode stays out of the macOS Dock** while indexing in the background;
+  the setup wizard and desktop app mode remain visible in the Dock.
+- **Clicking the macOS Dock icon reopens the window** after it was closed to
+  the background.
 
 ## [1.0.20] — 2026-11-25
 
