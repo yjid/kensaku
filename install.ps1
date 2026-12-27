@@ -33,10 +33,24 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $Repo = "yjid/kensaku"
+# SignPath's test certificate for Kensaku. Windows does not trust it, so only this
+# exact certificate is accepted. Remove once releases use the trusted certificate.
+$TestCertificateSha256 = "b5556f7221fbb81a38ff6b9119fe7da743e0453886b8af55ac52166bf8f15bf4"
 
 function Fail([string]$Message) {
     Write-Error "kensaku: $Message"
     exit 1
+}
+
+function Get-CertificateSha256($Certificate) {
+    if ($null -eq $Certificate) { return "" }
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [System.BitConverter]::ToString($sha256.ComputeHash($Certificate.RawData)).Replace("-", "").ToLowerInvariant()
+    }
+    finally {
+        $sha256.Dispose()
+    }
 }
 
 $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
@@ -114,7 +128,7 @@ try {
     foreach ($line in Get-Content -LiteralPath $sumsPath) {
         $parts = $line.Trim() -split "\s+", 2
         if ($parts.Count -eq 2) {
-            $name = $parts[1].TrimStart("*")
+            $name = $parts[1].TrimStart("*") -replace "^\./", ""
             if ($name -eq $installerName) {
                 $expected = $parts[0].ToLowerInvariant()
                 break
@@ -132,16 +146,21 @@ try {
 
     Write-Host "Verifying Authenticode signature"
     $signature = Get-AuthenticodeSignature -LiteralPath $installerPath
-    if ($signature.Status -ne "Valid") {
+    if ($signature.Status -eq "Valid") {
+        Write-Host "Signed by $($signature.SignerCertificate.Subject)"
+    }
+    # UnknownError means the file is intact but its certificate is not trusted.
+    elseif ($signature.Status -eq "UnknownError" -and
+        (Get-CertificateSha256 $signature.SignerCertificate) -eq $TestCertificateSha256) {
+        Write-Host "Signed with Kensaku's test certificate (not yet trusted by Windows)"
+    }
+    else {
         if ($SkipSignatureCheck) {
             Write-Warning "Signature status is $($signature.Status); continuing because -SkipSignatureCheck was passed."
         }
         else {
-            Fail "The installer signature is $($signature.Status), not Valid. Re-download from GitHub Releases."
+            Fail "The installer signature is $($signature.Status) and is not from Kensaku. Re-download from GitHub Releases."
         }
-    }
-    else {
-        Write-Host "Signed by $($signature.SignerCertificate.Subject)"
     }
 
     if ($VerifyOnly) {

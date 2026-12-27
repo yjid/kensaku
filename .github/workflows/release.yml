@@ -623,7 +623,8 @@ jobs:
       - name: Write checksums
         run: |
           cd release
-          find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS
+          # Plain names: the one-line installers match the bare file name.
+          find . -type f ! -name SHA256SUMS -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS
 
       - name: Create or update the draft release
         env:

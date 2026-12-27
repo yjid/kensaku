@@ -99,7 +99,8 @@ Verify manual downloads against `SHA256SUMS` attached to the GitHub release.
 The one-line installers (`install.sh`, `install.ps1`) download only from the
 release's `latest.json` over HTTPS, verify the artifact against `SHA256SUMS`,
 and refuse a mismatch. The Windows script also requires a `Valid` Authenticode
-signature before running the NSIS installer. macOS is still unsigned and not
+signature, or an intact signature from the exact test certificate pinned in the
+script, before running the NSIS installer. macOS is still unsigned and not
 notarized; the installer prints the Gatekeeper steps and does not weaken
 Gatekeeper globally.
 

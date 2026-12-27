@@ -16,6 +16,9 @@ versioning: [SemVer](https://semver.org/).
   settings and index across `scoop update`.
 
 ### Fixed
+- **The one-line install commands work again.** They did not recognize the file
+  names in the release's checksum list, so they stopped before installing on
+  every system. On Windows they also refused Kensaku's own test certificate.
 - **Searching while indexing no longer freezes the app** (#206). Extraction
   workers paused for a running search on the same threads that search needed, so
   each could wait for the other forever. Pausing indexing could block search the

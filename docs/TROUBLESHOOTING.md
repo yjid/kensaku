@@ -17,10 +17,10 @@ one pass, and each failing row names its own fix.
   run the installer again after the draft is published.
 - **SHA-256 mismatch:** re-download from GitHub Releases. Do not bypass the
   check; it means the file changed in transit or the mirror is stale.
-- **Windows “signature is NotSigned/UnknownError”:** `UnknownError` is expected
-  for now, because the installers are signed with a test certificate. Use winget
-  or the setup file from Releases, and check it against `SHA256SUMS`.
-  `NotSigned` is not expected: re-download from the official release.
+- **Windows “signature is NotSigned/UnknownError”:** the 1.0.20
+  script rejects Kensaku's test certificate. Run the one-line command again to get
+  the current script, or use winget. If the current script still refuses the file,
+  re-download it from the official release.
 - **Linux AppImage will not start:** install FUSE (`libfuse2` on Ubuntu 22.04,
   `libfuse2t64` on 24.04) or rerun the installer with `--system` to use the
   `.deb`/`.rpm` instead.

@@ -97,8 +97,6 @@ curl -fsSL https://github.com/yjid/kensaku/releases/latest/download/install.sh |
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/yjid/kensaku/releases/latest/download/install.ps1 | iex"
 ```
 
-> **Windows:** this command currently stops at its signature check, because the installers are signed with a test certificate. Use winget below or the setup file from [Releases](https://github.com/yjid/kensaku/releases/latest) for now.
-
 Both install per user, so no admin prompt. Want to read the script first? Download it, check it, then run it with `--dry-run`. Manual downloads, system-wide installs, and uninstall steps are in [docs/INSTALL.md](docs/INSTALL.md).
 
 **Package managers**

@@ -80,8 +80,10 @@ https://github.com/yjid/kensaku/releases/latest/download/install.ps1
 
 CI checks `bash -n install.sh` and parses `install.ps1` with the PowerShell
 parser. Before publishing, run each with `--dry-run` / `-DryRun` and confirm the
-resolved asset URL and version. The installers verify `SHA256SUMS`; Windows also
-requires a `Valid` Authenticode signature.
+resolved asset URL and version. After publishing, run each with `--verify-only` /
+`-VerifyOnly`: a dry run does not check the checksum or signature. The installers
+verify `SHA256SUMS`; Windows also requires a `Valid` Authenticode signature or the exact test certificate pinned in
+`install.ps1`. Remove that pin after switching to `release-signing`.
 
 ### ONNX Runtime
 

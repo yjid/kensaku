@@ -120,7 +120,7 @@ if (sumsPath) {
   if (sums !== undefined) {
     const hashes = new Map();
     for (const line of sums.split(/\r?\n/)) {
-      const match = /^([a-f0-9]{64})\s+\*?\.\/(.+)$/.exec(line.trim());
+      const match = /^([a-f0-9]{64})\s+\*?(?:\.\/)?(.+)$/.exec(line.trim());
       if (match) hashes.set(match[2], match[1]);
     }
 

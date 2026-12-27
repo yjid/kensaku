@@ -43,10 +43,9 @@ curl -fsSL https://github.com/yjid/kensaku/releases/latest/download/install.sh |
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/yjid/kensaku/releases/latest/download/install.ps1 | iex"
 ```
 
-- **Currently stops at the signature check,** because the installers are signed
-  with a test certificate. Use winget or the setup file from Releases for now.
-- Downloads the NSIS setup, checks its SHA-256 and signature,
-  and installs per-user. No UAC prompt.
+- Downloads the NSIS setup, checks its SHA-256 and signature, and installs
+  per-user. No UAC prompt. It accepts a trusted signature or Kensaku's own test
+  certificate, and refuses anything else.
 - The installer runs with `/P /UPDATE` (progress) or `/S /UPDATE` with
   `-Silent`; `/UPDATE` preserves `%APPDATA%\kensaku` and the index.
 - Later releases update in-app; no installer is needed.

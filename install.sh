@@ -281,6 +281,7 @@ EXPECTED="$(awk -v name="$ASSET" '
   {
     file=$2
     sub(/^\*/, "", file)
+    sub(/^\.\//, "", file)
     if (file == name) { print $1; exit }
   }
 ' "$SUMS")"
@@ -335,7 +336,7 @@ if [ "$OS" = "Linux" ] && [ "$MODE" = "system" ]; then
   PKG="$TMP/$PKG_NAME"
   download "$PKG_URL" "$PKG" || die "Could not download $PKG_NAME (is this architecture published?)"
   PKG_EXPECTED="$(awk -v name="$PKG_NAME" '
-    { file=$2; sub(/^\*/, "", file); if (file == name) { print $1; exit } }
+    { file=$2; sub(/^\*/, "", file); sub(/^\.\//, "", file); if (file == name) { print $1; exit } }
   ' "$SUMS")"
   [ -n "$PKG_EXPECTED" ] || die "$PKG_NAME is not listed in SHA256SUMS"
   PKG_ACTUAL="$(sha256 "$PKG")"
