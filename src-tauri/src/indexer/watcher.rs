@@ -1,16 +1,17 @@
 use crate::config::KensakuConfig;
 use crate::indexer::content::{
-    ContentIndex, is_indexable_extension, is_indexable_file_name, read_text_content,
+    ContentIndex, is_indexable_extension, is_indexable_file_name, read_text_content_checked,
 };
 use crate::indexer::extract::image as image_util;
 use crate::indexer::metadata::MetadataStore;
 use crate::indexer::walker::{
     FileEntry, file_identity, is_cloud_placeholder, is_cloud_placeholder_path, is_sensitive_path,
-    prunes_for_roots, starts_with_any, walk_directories,
+    prunes_for_roots, starts_with_any, walk_directories_until,
 };
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::RwLock;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,6 +43,52 @@ impl WatcherHandle {
 impl Drop for WatcherHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+type TrackedWorkers = Arc<std::sync::Mutex<Vec<thread::JoinHandle<()>>>>;
+
+thread_local! {
+    static TRACKED_WORKERS: RefCell<Option<TrackedWorkers>> = const { RefCell::new(None) };
+    static WATCHER_STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+fn current_watcher_stop() -> Arc<AtomicBool> {
+    WATCHER_STOP
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+}
+
+/// Registers a watcher background worker with the owning watcher thread so a
+/// crawl can wait for it before taking ownership of the indexes. Detached
+/// workers otherwise outlive the joined watcher and can race a new crawl.
+fn prune_finished_workers(registry: &TrackedWorkers) {
+    let finished: Vec<thread::JoinHandle<()>> = {
+        let mut handles = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut finished = Vec::new();
+        let mut index = 0;
+        while index < handles.len() {
+            if handles[index].is_finished() {
+                finished.push(handles.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        finished
+    };
+    for handle in finished {
+        let _ = handle.join();
+    }
+}
+
+fn track_worker(handle: thread::JoinHandle<()>) {
+    let registry = TRACKED_WORKERS.with(|slot| slot.borrow().clone());
+    if let Some(registry) = registry {
+        prune_finished_workers(&registry);
+        registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
     }
 }
 
@@ -130,6 +177,16 @@ fn modified_secs(meta: &std::fs::Metadata) -> u64 {
 
 /// Applies a settled path, re-queueing fresh files until their size and mtime
 /// stop moving (browser saves often create then keep writing).
+/// True when the filesystem still reports the exact size and mtime a worker
+/// read. Used under the metadata write lock so a stale detached worker cannot
+/// downgrade a newer metadata row; comparing against the disk (not ordering
+/// mtimes) also handles restored/older mtimes from `cp -p` or `git checkout`.
+pub(crate) fn path_matches_version(path: &Path, modified: u64, size: u64) -> bool {
+    std::fs::metadata(path)
+        .ok()
+        .is_some_and(|meta| meta.len() == size && modified_secs(&meta) == modified)
+}
+
 fn apply_settled(
     path: PathBuf,
     pending: PendingUpsert,
@@ -180,14 +237,24 @@ fn apply_settled(
         // Only paths queued as a subtree repair take this branch; ordinary
         // directory metadata changes still just refresh the row.
         if pending.subtree {
-            let _ = reindex_subtree(path, cfg, metadata, content_index);
+            spawn_reindex_subtree(path, cfg, metadata, content_index);
         } else {
-            handle_file_upsert(&path, metadata, content_index);
+            let _ = handle_file_upsert(&path, metadata, content_index);
         }
         return;
     }
 
-    handle_file_upsert(&path, metadata, content_index);
+    if !handle_file_upsert(&path, metadata, content_index) {
+        queue.paths.insert(
+            path,
+            PendingUpsert {
+                deadline: now + FRESH_RETRY,
+                first_seen: pending.first_seen,
+                fingerprint: None,
+                subtree: false,
+            },
+        );
+    }
 }
 
 pub fn start_file_watcher(
@@ -276,8 +343,12 @@ fn run_watcher(
     let mut last_commit = SystemTime::now();
     let mut last_rescan: Option<Instant> = None;
     let rescan_running = Arc::new(AtomicBool::new(false));
+    let tracked_workers: TrackedWorkers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    TRACKED_WORKERS.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&tracked_workers)));
+    WATCHER_STOP.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&stop)));
 
-    loop {
+    'watcher: loop {
+        prune_finished_workers(&tracked_workers);
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -338,7 +409,7 @@ fn run_watcher(
                     break;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return; // Channel closed
+                    break 'watcher; // Channel closed
                 }
             }
         }
@@ -405,6 +476,20 @@ fn run_watcher(
         && let Some(c_index) = content_index.read().as_ref()
     {
         let _ = c_index.commit();
+    }
+    TRACKED_WORKERS.with(|slot| *slot.borrow_mut() = None);
+    WATCHER_STOP.with(|slot| *slot.borrow_mut() = None);
+    loop {
+        let handle = {
+            let mut handles = tracked_workers.lock().unwrap_or_else(|e| e.into_inner());
+            handles.pop()
+        };
+        match handle {
+            Some(handle) => {
+                let _ = handle.join();
+            }
+            None => break,
+        }
     }
 }
 
@@ -510,28 +595,48 @@ fn spawn_rescan(
     let metadata = Arc::clone(metadata);
     let content_index = Arc::clone(content_index);
     let running = Arc::clone(running);
-    thread::spawn(move || {
-        let changed = rescan_watched_dirs(&dirs, &cfg, &metadata, &content_index);
+    let stop = current_watcher_stop();
+    let handle = thread::spawn(move || {
+        let changed = rescan_watched_dirs_until(&dirs, &cfg, &metadata, &content_index, &stop);
         if changed > 0 {
             crate::say_err!("[Kensaku Watcher] Rescan reconciled {} paths", changed);
         }
         running.store(false, Ordering::SeqCst);
     });
+    track_worker(handle);
     true
 }
 
+#[cfg(test)]
 fn rescan_watched_dirs(
     watched_dirs: &[PathBuf],
     cfg: &KensakuConfig,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
 ) -> usize {
-    let entries = walk_directories(
+    let never = AtomicBool::new(false);
+    rescan_watched_dirs_until(watched_dirs, cfg, metadata, content_index, &never)
+}
+
+fn rescan_watched_dirs_until(
+    watched_dirs: &[PathBuf],
+    cfg: &KensakuConfig,
+    metadata: &Arc<RwLock<MetadataStore>>,
+    content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    stop: &AtomicBool,
+) -> usize {
+    let entries = walk_directories_until(
         watched_dirs,
         &cfg.excluded_dirs,
         cfg.include_ignored,
         cfg.skip_hidden,
+        stop,
     );
+    if stop.load(Ordering::SeqCst) {
+        // A cancelled walk returns an empty inventory; it must never be used
+        // to prove that indexed paths disappeared.
+        return 0;
+    }
     let seen: HashSet<PathBuf> = entries
         .iter()
         .filter(|entry| !is_path_excluded(&entry.path, cfg))
@@ -540,6 +645,9 @@ fn rescan_watched_dirs(
 
     let mut changed = 0;
     for entry in &entries {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         if is_path_excluded(&entry.path, cfg) {
             continue;
         }
@@ -560,6 +668,16 @@ fn rescan_watched_dirs(
         changed += 1;
     }
 
+    if stop.load(Ordering::SeqCst) {
+        if changed > 0
+            && let Some(c_index) = content_index.read().as_ref()
+            && let Err(error) = c_index.commit()
+        {
+            crate::say_err!("[Kensaku Watcher] Rescan commit failed: {}", error);
+            return 0;
+        }
+        return changed;
+    }
     // Only roots that can be read can prove a path is gone; unmounted drives
     // keep their metadata.
     let available: Vec<&PathBuf> = watched_dirs
@@ -782,6 +900,35 @@ fn handle_directory_rename(
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
 ) {
     let old_paths = metadata.write().rename_prefix(old_path, new_path);
+    let moved_content_files: Vec<PathBuf> = {
+        let store = metadata.read();
+        old_paths
+            .iter()
+            .filter_map(|old| {
+                let relative = old.strip_prefix(old_path).ok()?;
+                let moved = new_path.join(relative);
+                let entry = store.get(&moved)?;
+                if entry.is_dir || crate::indexer::extract::is_name_only_path(&moved) {
+                    return None;
+                }
+                if !(is_indexable_extension(entry.extension)
+                    || is_indexable_file_name(&entry.name)
+                    || crate::indexer::extract::external::handles(&moved))
+                {
+                    return None;
+                }
+                if is_cloud_placeholder_path(&moved) {
+                    return None;
+                }
+                Some(moved)
+            })
+            .collect()
+    };
+    // The repair worker may be cancelled when the watcher stops; leaving these
+    // rows pending ensures the next crawl restores their content.
+    if !moved_content_files.is_empty() {
+        metadata.write().mark_paths_pending(&moved_content_files);
+    }
 
     // The old path terms no longer match anything; the repair walk re-adds
     // fresh documents under the new paths.
@@ -792,7 +939,59 @@ fn handle_directory_rename(
         let _ = c_index.commit();
     }
 
-    let _ = reindex_subtree(new_path.to_path_buf(), cfg, metadata, content_index);
+    spawn_reindex_subtree(new_path.to_path_buf(), cfg, metadata, content_index);
+}
+
+/// Applies a content-index write only if metadata still records the same
+/// file version (size + mtime) that the worker read. Holding the metadata read
+/// lock across the check and write keeps a crawl from recording a newer stamp
+/// and indexing it before a detached worker deletes or overwrites that newer
+/// document.
+fn apply_if_current_version<F>(
+    path: &Path,
+    modified: u64,
+    size: u64,
+    metadata: &Arc<RwLock<MetadataStore>>,
+    apply: F,
+) -> bool
+where
+    F: FnOnce(),
+{
+    let guard = metadata.read();
+    if guard
+        .get(path)
+        .is_some_and(|entry| entry.modified == modified && entry.size == size)
+    {
+        apply();
+        true
+    } else {
+        false
+    }
+}
+
+/// Updates a row's pending flag only while metadata still holds the version
+/// the worker read, so an older successful read cannot clear a newer retry.
+fn update_pending_if_current(
+    path: &Path,
+    modified: u64,
+    size: u64,
+    metadata: &Arc<RwLock<MetadataStore>>,
+    retry: bool,
+) -> bool {
+    let mut guard = metadata.write();
+    if guard
+        .get(path)
+        .is_some_and(|entry| entry.modified == modified && entry.size == size)
+    {
+        if retry {
+            guard.set_content_pending(path);
+        } else {
+            guard.clear_content_pending(path);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// Re-adds every path below `dir` to metadata and the content index.
@@ -801,11 +1000,39 @@ fn handle_directory_rename(
 /// the tree for a paired rename (`RenameMode::Both`), but Windows emits
 /// `From`/`To` separately and macOS/FSEvents has no pairing at all, so the
 /// only way to keep the subtree searchable is to walk it explicitly (#187).
+fn spawn_reindex_subtree(
+    dir: PathBuf,
+    cfg: &KensakuConfig,
+    metadata: &Arc<RwLock<MetadataStore>>,
+    content_index: &Arc<RwLock<Option<ContentIndex>>>,
+) {
+    let handle =
+        reindex_subtree_with_stop(dir, cfg, metadata, content_index, current_watcher_stop());
+    track_worker(handle);
+}
+
+#[cfg(test)]
 fn reindex_subtree(
     dir: PathBuf,
     cfg: &KensakuConfig,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
+) -> thread::JoinHandle<()> {
+    reindex_subtree_with_stop(
+        dir,
+        cfg,
+        metadata,
+        content_index,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+fn reindex_subtree_with_stop(
+    dir: PathBuf,
+    cfg: &KensakuConfig,
+    metadata: &Arc<RwLock<MetadataStore>>,
+    content_index: &Arc<RwLock<Option<ContentIndex>>>,
+    stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     let excluded_dirs = cfg.excluded_dirs.clone();
     let excluded_extensions = cfg.excluded_extensions.clone();
@@ -817,15 +1044,19 @@ fn reindex_subtree(
     // A large directory move can take a while; re-index it off the watcher
     // thread so event draining is not blocked.
     thread::spawn(move || {
-        let entries = walk_directories(
+        let entries = walk_directories_until(
             std::slice::from_ref(&dir),
             &excluded_dirs,
             include_ignored,
             skip_hidden,
+            stop.as_ref(),
         );
         let mut pending_commits = 0usize;
 
-        for entry in entries {
+        for mut entry in entries {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
             // The crawl drops excluded extensions before touching metadata;
             // a rename must do the same or moving a folder re-adds them.
             if !entry.is_dir
@@ -853,7 +1084,24 @@ fn reindex_subtree(
                 .extension
                 .is_some_and(image_util::is_supported_image_extension);
 
-            metadata.write().add(entry);
+            entry.content_pending = is_indexable && !is_cloud_placeholder_path(&path);
+            {
+                let mut metadata_guard = metadata.write();
+                if !path_matches_version(&path, modified, size) {
+                    let known = metadata_guard.get(&path).is_some();
+                    if known {
+                        metadata_guard.set_content_pending(&path);
+                    }
+                    drop(metadata_guard);
+                    if !known {
+                        // A newly discovered child has no row to mark pending;
+                        // process the current version directly instead.
+                        let _ = handle_file_upsert(&path, &metadata, &content_index);
+                    }
+                    continue;
+                }
+                metadata_guard.add(entry);
+            }
 
             let image_db = metadata.read().db();
             let mut image_hashed = false;
@@ -885,19 +1133,64 @@ fn reindex_subtree(
                 continue;
             }
 
-            let content = read_text_content(
+            let (content, retry) = read_text_content_checked(
                 &path,
                 crate::indexer::extract::content_max_text_bytes() as u64,
             );
-            if let Some(content) = content.as_deref()
+            if retry {
+                let _ = update_pending_if_current(&path, modified, size, &metadata, true);
+            } else if let Some(content) = content.as_deref() {
+                let mut index_ok = content_index.read().is_none();
+                if apply_if_current_version(&path, modified, size, &metadata, || {
+                    if let Some(c_index) = content_index.read().as_ref() {
+                        index_ok = c_index
+                            .add_or_update(&path, &name, content, modified, size, extension)
+                            .is_ok();
+                    }
+                }) {
+                    let committed = content_index
+                        .read()
+                        .as_ref()
+                        .is_none_or(|c_index| c_index.commit().is_ok());
+                    let _ = update_pending_if_current(
+                        &path,
+                        modified,
+                        size,
+                        &metadata,
+                        !(index_ok && committed),
+                    );
+                    pending_commits += 1;
+                }
+            } else if path_matches_version(&path, modified, size) {
+                let mut index_ok = content_index.read().is_none();
+                if apply_if_current_version(&path, modified, size, &metadata, || {
+                    if let Some(c_index) = content_index.read().as_ref() {
+                        // A definitive empty read replaces stale text instead
+                        // of leaving the old document searchable.
+                        index_ok = c_index.remove(&path).is_ok();
+                    }
+                }) {
+                    let committed = content_index
+                        .read()
+                        .as_ref()
+                        .is_none_or(|c_index| c_index.commit().is_ok());
+                    let _ = update_pending_if_current(
+                        &path,
+                        modified,
+                        size,
+                        &metadata,
+                        !(index_ok && committed),
+                    );
+                    pending_commits += 1;
+                }
+            } else if !path_matches_version(&path, modified, size) {
+                let _ = update_pending_if_current(&path, modified, size, &metadata, true);
+            }
+            if pending_commits >= 1000
                 && let Some(c_index) = content_index.read().as_ref()
             {
-                let _ = c_index.add_or_update(&path, &name, content, modified, size, extension);
-                pending_commits += 1;
-                if pending_commits >= 1000 {
-                    let _ = c_index.commit();
-                    pending_commits = 0;
-                }
+                let _ = c_index.commit();
+                pending_commits = 0;
             }
             if is_image {
                 assign_image_burst(&path, content.as_deref(), &metadata);
@@ -914,19 +1207,19 @@ fn handle_file_upsert(
     path: &Path,
     metadata: &Arc<RwLock<MetadataStore>>,
     content_index: &Arc<RwLock<Option<ContentIndex>>>,
-) {
+) -> bool {
     // Skip entries whose parent directory is already gone: creating them would
     // leave orphan rows behind after a directory removal.
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        return;
+        return true;
     }
 
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
-        Err(_) => return,
+        Err(_) => return false,
     };
 
     let is_dir = meta.is_dir();
@@ -952,6 +1245,12 @@ fn handle_file_upsert(
     let (dev, ino) = file_identity(&meta);
     let char_bloom = crate::search::fuzzy::compute_char_mask(&name);
 
+    let will_read = !is_dir
+        && !crate::indexer::extract::is_name_only_path(path)
+        && !is_cloud_placeholder(&meta)
+        && (is_indexable_extension(extension.as_deref())
+            || is_indexable_file_name(&name)
+            || crate::indexer::extract::external::handles(path));
     let entry = FileEntry {
         id: 0,
         path: path.to_path_buf(),
@@ -963,10 +1262,16 @@ fn handle_file_upsert(
         dev,
         ino,
         char_bloom,
-        content_pending: false,
+        content_pending: will_read,
     };
 
-    metadata.write().add(entry);
+    {
+        let mut metadata_guard = metadata.write();
+        if !path_matches_version(path, modified, meta.len()) {
+            return false;
+        }
+        metadata_guard.add(entry);
+    }
 
     // Image dimensions and perceptual hash are best-effort so duplicate
     // detection stays fresh for changed files. Thumbnails remain lazy and are
@@ -999,39 +1304,78 @@ fn handle_file_upsert(
         metadata.write().clear_burst_for_path(path);
     }
 
-    let content = if !is_dir
+    let mut attempted_read = false;
+    let (content, retry) = if !is_dir
         && !crate::indexer::extract::is_name_only_path(path)
         && (is_indexable_extension(extension.as_deref())
             || is_indexable_file_name(&name)
             || crate::indexer::extract::external::handles(path))
         && !is_cloud_placeholder(&meta)
     {
+        attempted_read = true;
         // Match the crawl's configured cap. A hard-coded 100 KB truncated the
         // first save of any larger file, and the content index kept that
         // truncated document until the next full crawl.
-        read_text_content(
+        read_text_content_checked(
             path,
             crate::indexer::extract::content_max_text_bytes() as u64,
         )
     } else {
-        None
+        (None, false)
     };
-    if let Some(content) = content.as_deref()
-        && let Some(c_index) = content_index.read().as_ref()
-    {
-        let _ = c_index.add_or_update(
-            path,
-            &name,
-            content,
-            modified,
-            meta.len(),
-            extension.as_deref(),
-        );
+    if attempted_read && retry {
+        let _ = update_pending_if_current(path, modified, meta.len(), metadata, true);
+    } else if let Some(content) = content.as_deref() {
+        let mut index_ok = content_index.read().is_none();
+        let applied = apply_if_current_version(path, modified, meta.len(), metadata, || {
+            if let Some(c_index) = content_index.read().as_ref() {
+                index_ok = c_index
+                    .add_or_update(
+                        path,
+                        &name,
+                        content,
+                        modified,
+                        meta.len(),
+                        extension.as_deref(),
+                    )
+                    .is_ok();
+            }
+        });
+        if applied && index_ok {
+            let committed = content_index
+                .read()
+                .as_ref()
+                .is_none_or(|c_index| c_index.commit().is_ok());
+            let _ = update_pending_if_current(path, modified, meta.len(), metadata, !committed);
+        } else if applied {
+            let _ = update_pending_if_current(path, modified, meta.len(), metadata, true);
+        }
+    } else if attempted_read {
+        let mut index_ok = content_index.read().is_none();
+        let applied = path_matches_version(path, modified, meta.len())
+            && apply_if_current_version(path, modified, meta.len(), metadata, || {
+                if let Some(c_index) = content_index.read().as_ref() {
+                    // Retire old text when a later read definitively has none;
+                    // skipped reads (cloud placeholder, names-only, non-indexable)
+                    // and retries keep it until a real extraction completes.
+                    index_ok = c_index.remove(path).is_ok();
+                }
+            });
+        if applied && index_ok {
+            let committed = content_index
+                .read()
+                .as_ref()
+                .is_none_or(|c_index| c_index.commit().is_ok());
+            let _ = update_pending_if_current(path, modified, meta.len(), metadata, !committed);
+        } else if applied || !path_matches_version(path, modified, meta.len()) {
+            let _ = update_pending_if_current(path, modified, meta.len(), metadata, true);
+        }
     }
 
     if !is_dir && is_image && !is_cloud_placeholder(&meta) {
         assign_image_burst(path, content.as_deref(), metadata);
     }
+    true
 }
 
 /// Removes a path from metadata and the content index.
@@ -1337,6 +1681,181 @@ mod tests {
             Instant::now(),
         );
         assert!(metadata.read().get(&new).is_none());
+    }
+
+    #[test]
+    fn definitive_empty_read_retires_old_content() {
+        let dir = temp_dir("retire-empty");
+        let file = dir.join("analysis.txt");
+        let index = ContentIndex::new(&dir.join("idx")).expect("create content index");
+        index
+            .add_or_update(&file, "analysis.txt", "stale_needle", 1, 1, Some("txt"))
+            .expect("seed document");
+        index.commit().expect("commit seed");
+        assert_eq!(index.search("stale_needle", 10, None).len(), 1);
+
+        std::fs::write(&file, b"").unwrap();
+        let metadata = store(&dir);
+        let content_index = Arc::new(RwLock::new(Some(index)));
+        handle_file_upsert(&file, &metadata, &content_index);
+        let guard = content_index.read();
+        let index = guard.as_ref().expect("content index");
+        index.commit().expect("commit removal");
+        assert!(
+            index.search("stale_needle", 10, None).is_empty(),
+            "definitive empty extraction must remove stale text"
+        );
+    }
+
+    #[test]
+    fn cancelled_rescan_keeps_existing_index_entries() {
+        let root = temp_dir("cancel-rescan");
+        let file = root.join("keep.txt");
+        std::fs::write(&file, "keep_needle").unwrap();
+        let cfg = KensakuConfig {
+            watched_dirs: vec![root.clone()],
+            ..KensakuConfig::default()
+        };
+        let metadata = store(&root);
+        let content_index = Arc::new(RwLock::new(Some(
+            ContentIndex::new(&root.join("idx")).expect("create content index"),
+        )));
+        handle_file_upsert(&file, &metadata, &content_index);
+        if let Some(index) = content_index.read().as_ref() {
+            index.commit().expect("commit seed");
+        }
+        assert_eq!(
+            content_index
+                .read()
+                .as_ref()
+                .expect("index")
+                .search("keep_needle", 10, None)
+                .len(),
+            1
+        );
+
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            rescan_watched_dirs_until(
+                std::slice::from_ref(&root),
+                &cfg,
+                &metadata,
+                &content_index,
+                &stop,
+            ),
+            0
+        );
+        assert!(
+            metadata.read().get(&file).is_some(),
+            "cancelled rescan must not delete metadata"
+        );
+        assert_eq!(
+            content_index
+                .read()
+                .as_ref()
+                .expect("index")
+                .search("keep_needle", 10, None)
+                .len(),
+            1,
+            "cancelled rescan must not delete indexed text"
+        );
+    }
+
+    #[test]
+    fn cancelled_subtree_worker_stops_before_indexing() {
+        let root = temp_dir("cancel-subtree");
+        let file = root.join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let cfg = KensakuConfig {
+            watched_dirs: vec![root.clone()],
+            ..KensakuConfig::default()
+        };
+        let metadata = store(&root);
+        let content_index = no_content();
+        reindex_subtree_with_stop(
+            root.clone(),
+            &cfg,
+            &metadata,
+            &content_index,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .join()
+        .expect("cancelled worker exits");
+        assert!(
+            metadata.read().get(&file).is_none(),
+            "cancelled worker must not index files"
+        );
+    }
+
+    #[test]
+    fn stale_worker_version_is_ignored() {
+        let dir = temp_dir("stale-version");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "one").unwrap();
+        let metadata = store(&dir);
+        let content_index = no_content();
+        handle_file_upsert(&file, &metadata, &content_index);
+        let entry = metadata.read().get(&file).expect("metadata row");
+        let mut applied = 0;
+        assert!(!apply_if_current_version(
+            &file,
+            entry.modified + 1,
+            entry.size,
+            &metadata,
+            || applied += 1,
+        ));
+        assert_eq!(applied, 0);
+        assert!(apply_if_current_version(
+            &file,
+            entry.modified,
+            entry.size,
+            &metadata,
+            || applied += 1,
+        ));
+        assert_eq!(applied, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_read_keeps_old_content_and_marks_pending() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("retry-read");
+        let file = dir.join("locked.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let index = ContentIndex::new(&dir.join("idx")).expect("create content index");
+        index
+            .add_or_update(&file, "locked.txt", "keep_needle", 1, 1, Some("txt"))
+            .expect("seed document");
+        index.commit().expect("commit seed");
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file).is_ok() {
+            // Privileged Unix users can still read mode 000; skip this case.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+        let metadata = store(&dir);
+        let content_index = Arc::new(RwLock::new(Some(index)));
+        handle_file_upsert(&file, &metadata, &content_index);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let guard = content_index.read();
+        let index = guard.as_ref().expect("content index");
+        index.commit().expect("commit");
+        assert_eq!(
+            index.search("keep_needle", 10, None).len(),
+            1,
+            "failed read must not erase prior text"
+        );
+        drop(guard);
+        assert!(
+            metadata
+                .read()
+                .get(&file)
+                .is_some_and(|entry| entry.content_pending),
+            "failed read should be scheduled for retry"
+        );
     }
 
     #[test]

@@ -1098,6 +1098,11 @@ impl IndexerManager {
 
             let extract_done = AtomicUsize::new(0);
             let mut extracted_paths: HashSet<PathBuf> = HashSet::new();
+            // Every path whose extraction actually completed this crawl
+            // (including a definitive empty result). Cancellation or a skipped
+            // job leaves the path out, so pending rows stay pending.
+            let mut completed_paths: HashSet<PathBuf> = HashSet::new();
+            let mut failed_commit_paths: HashSet<PathBuf> = HashSet::new();
             // Files whose extraction did not finish this crawl. They keep (or
             // gain) the pending flag so the next crawl retries them; before,
             // a timed-out or OCR-less image was recorded as "no text" forever.
@@ -1191,7 +1196,7 @@ impl IndexerManager {
                             // indexing. The vectors travel with the text so the
                             // semantic tier never has to touch the file again.
                             let (units, content_hash) = match (model.as_ref(), content.as_deref()) {
-                                (Some(model), Some(text)) if !text.trim().is_empty() => {
+                                (Some(model), Some(text)) if !retry && !text.trim().is_empty() => {
                                     let chunks = chunk_text(text, job.size as usize);
                                     let vectors: Vec<(usize, usize, Vec<i8>)> = chunks
                                         .into_par_iter()
@@ -1241,8 +1246,25 @@ impl IndexerManager {
                 // Single writer for both indexes (Tantivy requires one).
                 let index_guard = content_index.read();
                 let c_index = index_guard.as_ref();
-                for work in rx {
-                    if let Some(ref content) = work.content
+                for mut work in rx {
+                    if !work.retry
+                        && work.content.is_none()
+                        && !crate::indexer::watcher::path_matches_version(
+                            &work.path,
+                            work.modified,
+                            work.size,
+                        )
+                    {
+                        // A file rewritten during extraction must not let an
+                        // empty read erase the content saved for its newer
+                        // version; keep it pending for a bounded reread.
+                        work.retry = true;
+                    }
+                    if !work.retry {
+                        completed_paths.insert(work.path.clone());
+                    }
+                    if !work.retry
+                        && let Some(ref content) = work.content
                         && let Some(c_index) = c_index
                     {
                         let _ = c_index.add_or_update(
@@ -1265,6 +1287,13 @@ impl IndexerManager {
                             st.content_indexed = content_count;
                             Self::emit_status(&app_handle, &st);
                         }
+                    } else if !work.retry
+                        && let Some(c_index) = c_index
+                    {
+                        // A completed read with no text must not leave the
+                        // previous text searchable; incomplete reads keep it.
+                        let _ = c_index.remove(&work.path);
+                        pending_commits += 1;
                     }
 
                     if let Some(signature) = work.image_sig.as_deref()
@@ -1317,7 +1346,8 @@ impl IndexerManager {
                     // and leaves the node for the embed worker instead of deleting
                     // searchable text.
                     let mut units_ok = embed_model_id.is_none() || db_handle.is_some();
-                    if let Some(model_id) = embed_model_id
+                    if !work.retry
+                        && let Some(model_id) = embed_model_id
                         && let Some(db) = db_handle.as_ref()
                     {
                         for (start, end, vector) in &work.units {
@@ -1349,11 +1379,21 @@ impl IndexerManager {
                             }
                         }
                         if units_ok {
-                            let _ = db.update_node_indexed_gen(
-                                work.node_id,
-                                1,
-                                work.content_hash.as_deref(),
-                            );
+                            if let Some(hash) = work.content_hash.as_deref() {
+                                let _ = db.update_node_indexed_gen(work.node_id, 1, Some(hash));
+                            } else {
+                                // Empty content must clear any hash from the
+                                // file's former text, not preserve it.
+                                let _ = db.clear_node_content_hash(work.node_id, 1);
+                            }
+                        }
+                    }
+
+                    if !work.retry && embed_model_id.is_none() && work.node_id > 0 {
+                        // Semantic indexing is off: clear any stale hash from
+                        // a previous semantic run without marking indexed_gen.
+                        if let Some(db) = db_handle.as_ref() {
+                            let _ = db.clear_node_content_hash_only(work.node_id);
                         }
                     }
 
@@ -1372,7 +1412,16 @@ impl IndexerManager {
                     {
                         // Search index first: a crash between the two leaves
                         // files pending (re-read), never indexed-but-forgotten.
-                        let _ = c_index.commit();
+                        if let Err(error) = c_index.commit() {
+                            crate::say_err!(
+                                "[Kensaku Indexer] mid-crawl content commit failed: {error}"
+                            );
+                            let mut store = metadata.write();
+                            for path in &completed_paths {
+                                store.set_content_pending(path);
+                                failed_commit_paths.insert(path.clone());
+                            }
+                        }
                         if let Some(db) = db_handle.as_ref()
                             && let Err(e) = db.commit_and_reopen()
                         {
@@ -1431,7 +1480,12 @@ impl IndexerManager {
             // better than nothing) and they stay pending for the next crawl.
             let ocr_on = crate::indexer::extract::ocr_enabled();
             for path in &pending_images {
-                if retry_paths.contains(path) {
+                if retry_paths.contains(path) || failed_commit_paths.contains(path) {
+                    continue;
+                }
+                if !completed_paths.contains(path) {
+                    // Cancelled or never started: leave pending so the next
+                    // crawl resumes the extraction instead of skipping it.
                     continue;
                 }
                 if !extracted_paths.contains(path)
@@ -1462,6 +1516,7 @@ impl IndexerManager {
                     metadata.write().set_content_pending(path);
                 } else {
                     given_up += 1;
+                    metadata.write().clear_content_pending(path);
                 }
             }
             if !retry_paths.is_empty() {
@@ -1474,6 +1529,24 @@ impl IndexerManager {
                         String::new()
                     }
                 );
+            }
+
+            // Commit search-index writes before persisting completion flags.
+            // If this fails, leave completed paths pending so the next crawl
+            // retries them instead of skipping an uncommitted removal.
+            let mut content_commit_ok = true;
+            if pending_commits > 0
+                && let Some(c_index) = content_index.read().as_ref()
+                && let Err(error) = c_index.commit()
+            {
+                content_commit_ok = false;
+                crate::say_err!("[Kensaku Indexer] content commit failed: {error}");
+            }
+            if !content_commit_ok {
+                let mut store = metadata.write();
+                for path in &completed_paths {
+                    store.set_content_pending(path);
+                }
             }
 
             // Commit the SQLite transaction (batched writes)
@@ -1586,8 +1659,22 @@ impl IndexerManager {
             }
 
             // Final commit
-            if let Some(c_index) = content_index.read().as_ref() {
-                let _ = c_index.commit();
+            let mut final_commit_ok = true;
+            if let Some(c_index) = content_index.read().as_ref()
+                && let Err(error) = c_index.commit()
+            {
+                final_commit_ok = false;
+                crate::say_err!("[Kensaku Indexer] final content commit failed: {error}");
+            }
+            if !failed_commit_paths.is_empty() {
+                let mut store = metadata.write();
+                for path in &failed_commit_paths {
+                    if final_commit_ok && !retry_paths.contains(path) {
+                        store.clear_content_pending(path);
+                    } else {
+                        store.set_content_pending(path);
+                    }
+                }
             }
 
             last_reconcile_unix_secs.store(now_unix_secs(), Ordering::Relaxed);

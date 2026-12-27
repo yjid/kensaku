@@ -618,14 +618,32 @@ fn extract_document_tracked(
     max_bytes: u64,
     retry: &std::sync::Arc<AtomicBool>,
 ) -> Option<DocumentExtract> {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            retry.store(true, Ordering::SeqCst);
+            return None;
+        }
+    };
     let file_size = meta.len();
-    let mtime = meta
+    let mtime = match meta
         .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+    {
+        Some(duration) => duration.as_secs(),
+        None => {
+            retry.store(true, Ordering::SeqCst);
+            return None;
+        }
+    };
+    // Catch open failures (permissions, transient lock, network hiccup) before
+    // extractors collapse them into "no text". A missing permission must not
+    // look like a definitive empty file and erase the previous document.
+    if File::open(path).is_err() {
+        retry.store(true, Ordering::SeqCst);
+        return None;
+    }
 
     // Content policy: metadata-only above the configured file-size cap.
     // CSV/TSV/Parquet are sampled from the head, so their cost does not grow
@@ -704,6 +722,7 @@ fn extract_document_tracked(
                         "[Kensaku] Text extraction panicked; leaving pending: {}",
                         worker_path.display()
                     );
+                    worker_retry.store(true, Ordering::SeqCst);
                     None
                 });
                 // Ignore send errors: the caller may have timed out already.
@@ -776,6 +795,7 @@ fn extract_document_inner(
             Ok(document) => Some(document),
             Err(error) => {
                 warn_external_failure(path, &error);
+                retry.store(true, Ordering::SeqCst);
                 None
             }
         };
@@ -867,7 +887,11 @@ fn extract_document_inner(
             })
         }
         DocumentFormat::Rtf => {
-            let text = text::extract_rtf(path, capped_bytes)?;
+            let (text, io_retry) = text::extract_rtf_checked(path, capped_bytes);
+            if io_retry {
+                retry.store(true, Ordering::SeqCst);
+            }
+            let text = text?;
             Some(DocumentExtract {
                 text,
                 page_count: None,
@@ -953,10 +977,22 @@ fn extract_document_inner(
             let budget = capped_bytes.max(1024);
             if file_size > budget as u64 {
                 let half = budget / 2;
-                let mut f = File::open(path).ok()?;
+                let mut f = match File::open(path) {
+                    Ok(file) => file,
+                    Err(_) => {
+                        retry.store(true, Ordering::SeqCst);
+                        return None;
+                    }
+                };
 
                 let mut head_bytes = vec![0u8; half];
-                let n_head = f.read(&mut head_bytes).unwrap_or(0);
+                let n_head = match f.read(&mut head_bytes) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        retry.store(true, Ordering::SeqCst);
+                        return None;
+                    }
+                };
                 head_bytes.truncate(n_head);
                 // Never end the head mid-character.
                 let head_end = match std::str::from_utf8(&head_bytes) {
@@ -965,10 +1001,15 @@ fn extract_document_inner(
                 };
 
                 let mut tail_bytes = vec![0u8; half];
-                let n_tail = if f.seek(std::io::SeekFrom::End(-(half as i64))).is_ok() {
-                    f.read(&mut tail_bytes).unwrap_or(0)
-                } else {
-                    0
+                let n_tail = match f
+                    .seek(std::io::SeekFrom::End(-(half as i64)))
+                    .and_then(|_| f.read(&mut tail_bytes))
+                {
+                    Ok(n) => n,
+                    Err(_) => {
+                        retry.store(true, Ordering::SeqCst);
+                        return None;
+                    }
                 };
                 tail_bytes.truncate(n_tail);
                 // Start the tail on a character boundary (skip continuation
@@ -1003,7 +1044,11 @@ fn extract_document_inner(
                     format_name: "Text".to_string(),
                 })
             } else {
-                let text = text::extract_text(path, capped_bytes)?;
+                let (text, io_retry) = text::extract_text_checked(path, capped_bytes);
+                if io_retry {
+                    retry.store(true, Ordering::SeqCst);
+                }
+                let text = text?;
                 Some(DocumentExtract {
                     text,
                     page_count: None,
@@ -1124,6 +1169,41 @@ mod tests {
         assert!(document.text.contains("TailLabel"));
         assert!(!document.text.contains("head-url"));
         assert!(!document.text.contains("tail-url"));
+    }
+
+    #[test]
+    fn directory_reads_are_marked_retryable() {
+        for extension in ["ipynb", "txt"] {
+            let path = TempFile::path_for(extension);
+            std::fs::create_dir(&path).expect("create directory");
+            let (document, retry) = extract_document_checked(&path, 1_000_000);
+            let _ = std::fs::remove_dir(&path);
+            assert!(document.is_none(), "directory is not a document");
+            assert!(retry, "{extension} read failure must keep prior text");
+        }
+    }
+
+    #[test]
+    fn external_extractor_failure_marks_retryable() {
+        let file = TempFile::new("kensaku_ext_fail_300", b"content");
+        let extractor = ExternalExtractor {
+            name: "failing".to_string(),
+            extensions: vec!["kensaku_ext_fail_300".to_string()],
+            mime: Vec::new(),
+            command: "/nonexistent/kensaku-extractor-300".to_string(),
+            args: Vec::new(),
+            timeout_ms: 100,
+            max_output_bytes: 1_024,
+            enabled: true,
+        };
+        let _registry = crate::indexer::extract::external::REGISTRY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        external::set_extractors(vec![extractor]);
+        let (document, retry) = extract_document_checked(&file.path, 1_000_000);
+        external::set_extractors(Vec::new());
+        assert!(document.is_none());
+        assert!(retry, "external extractor error must keep prior text");
     }
 
     #[test]

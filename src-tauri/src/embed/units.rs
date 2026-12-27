@@ -123,6 +123,12 @@ impl UnitStore {
         self.vectors.extend_from_slice(vector);
     }
 
+    pub fn has_units_for_node(&self, node_id: u64) -> bool {
+        self.node_to_units
+            .get(&node_id)
+            .is_some_and(|units| !units.is_empty())
+    }
+
     pub fn remove_units_for_node(&mut self, node_id: u64) {
         let mut set = std::collections::HashSet::new();
         set.insert(node_id);

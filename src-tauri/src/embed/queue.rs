@@ -1,11 +1,13 @@
 use crate::embed::model::ModelRegistry;
 use crate::embed::units::{Unit, UnitStore, chunk_text};
 use crate::indexer::IndexingStatus;
-use crate::indexer::content::{is_indexable_extension, is_indexable_file_name, read_text_content};
+use crate::indexer::content::{
+    is_indexable_extension, is_indexable_file_name, read_text_content_checked,
+};
 use crate::indexer::metadata_db::MetadataDb;
 use parking_lot::RwLock;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -79,7 +81,11 @@ impl EmbeddingQueue {
                     .build()
                     .ok();
 
+                const MAX_EMBED_RETRY_ATTEMPTS: u32 = 3;
                 let mut hash_cache: HashMap<String, CachedChunks> = HashMap::new();
+                let mut excluded: HashSet<u64> = HashSet::new();
+                let mut retry_attempts: HashMap<u64, (u64, u64, u32)> = HashMap::new();
+                let mut processed_in_pass = 0usize;
                 let mut was_embedding = false;
 
                 while is_running.load(Ordering::SeqCst) {
@@ -91,20 +97,40 @@ impl EmbeddingQueue {
 
                     // TODO: Check battery state (e.g. AC power) and skip if on battery power
 
-                    // Fetch unindexed nodes (indexed_gen = 0), priority: recent first, small files first
-                    let pending_nodes = match db.get_nodes_for_embedding(16) {
-                        Ok(nodes) => nodes,
-                        Err(e) => {
-                            eprintln!(
-                                "[Kensaku Embedder] Failed to get nodes for embedding: {}",
-                                e
-                            );
-                            thread::sleep(Duration::from_millis(1000));
-                            continue;
-                        }
-                    };
+                    // Fetch unindexed nodes (indexed_gen = 0), priority: recent first, small files first.
+                    // Retryable failures stay excluded for the rest of this
+                    // pass so they cannot starve older files in the queue.
+                    let excluded_ids: Vec<u64> = excluded.iter().copied().collect();
+                    let pending_nodes =
+                        match db.get_nodes_for_embedding_excluding(16, &excluded_ids) {
+                            Ok(nodes) => nodes,
+                            Err(e) => {
+                                eprintln!(
+                                    "[Kensaku Embedder] Failed to get nodes for embedding: {}",
+                                    e
+                                );
+                                // Do not let a transient DB error strand the
+                                // pass's exclusions forever.
+                                excluded.clear();
+                                processed_in_pass = 0;
+                                thread::sleep(Duration::from_millis(1000));
+                                continue;
+                            }
+                        };
 
                     if pending_nodes.is_empty() {
+                        if !excluded.is_empty() {
+                            if processed_in_pass > 0 {
+                                excluded.clear();
+                                processed_in_pass = 0;
+                                continue;
+                            }
+                            // Every remaining candidate failed this pass: wait
+                            // before retrying instead of spinning on it.
+                            thread::sleep(Duration::from_secs(5));
+                            excluded.clear();
+                            continue;
+                        }
                         if was_embedding {
                             was_embedding = false;
                             if let Some(st_arc) = &status {
@@ -142,7 +168,7 @@ impl EmbeddingQueue {
                     let mut batch_units: Vec<(u64, Unit, Vec<i8>, String)> = Vec::new();
                     let mut batch_node_ids: Vec<u64> = Vec::new();
 
-                    for (node_id, path, size, _modified, _existing_hash) in pending_nodes {
+                    for (node_id, path, size, modified, _existing_hash) in pending_nodes {
                         if !is_running.load(Ordering::SeqCst) {
                             break;
                         }
@@ -164,6 +190,8 @@ impl EmbeddingQueue {
                             && !crate::indexer::extract::external::handles(&path)
                         {
                             let _ = db.update_node_indexed_gen(node_id, 1, None);
+                            retry_attempts.remove(&node_id);
+                            processed_in_pass += 1;
                             continue;
                         }
 
@@ -172,7 +200,10 @@ impl EmbeddingQueue {
                         // (or, for a phone over Phone Link, pops "offline"),
                         // so mark it done without touching its contents.
                         if crate::indexer::walker::is_cloud_placeholder_path(&path) {
-                            let _ = db.update_node_indexed_gen(node_id, 1, None);
+                            if db.update_node_indexed_gen(node_id, 1, None).is_ok() {
+                                retry_attempts.remove(&node_id);
+                            }
+                            processed_in_pass += 1;
                             continue;
                         }
 
@@ -182,22 +213,73 @@ impl EmbeddingQueue {
                         // indexed_gen = 0. Mark it done and drop any units left
                         // by a previous mode.
                         if crate::indexer::extract::is_name_only_path(&path) {
-                            let _ = db.update_node_indexed_gen(node_id, 1, None);
+                            let marked = db.update_node_indexed_gen(node_id, 1, None).is_ok();
                             let _ = db.delete_units_for_nodes(&[node_id]);
-                            let ids = std::collections::HashSet::from([node_id]);
+                            let ids = HashSet::from([node_id]);
                             unit_store.write().remove_units_for_nodes(&ids);
+                            if marked {
+                                retry_attempts.remove(&node_id);
+                            }
+                            processed_in_pass += 1;
                             continue;
                         }
 
-                        let content = match read_text_content(
+                        let (content, retry) = read_text_content_checked(
                             &path,
                             crate::indexer::extract::content_max_text_bytes() as u64,
-                        ) {
-                            Some(c) => c,
-                            None => {
-                                let _ = db.update_node_indexed_gen(node_id, 1, None);
+                        );
+                        let Some(content) = content.filter(|_| !retry) else {
+                            if retry {
+                                // Leave indexed_gen = 0 while transiently broken;
+                                // defer this node for the current pass, keep its
+                                // last good vectors, and continue with other
+                                // files. After a bounded number of attempts for
+                                // this file version, mark it processed instead
+                                // of reopening a permanently malformed file.
+                                let attempts =
+                                    retry_attempts.entry(node_id).or_insert((modified, size, 0));
+                                if attempts.0 != modified || attempts.1 != size {
+                                    *attempts = (modified, size, 0);
+                                }
+                                attempts.2 += 1;
+                                if attempts.2 >= MAX_EMBED_RETRY_ATTEMPTS {
+                                    match db
+                                        .finish_unreadable_embedding_node(node_id, modified, size)
+                                    {
+                                        Ok(_) => {
+                                            retry_attempts.remove(&node_id);
+                                        }
+                                        Err(_) => {
+                                            excluded.insert(node_id);
+                                        }
+                                    }
+                                } else {
+                                    excluded.insert(node_id);
+                                }
                                 continue;
                             }
+                            // Definitive empty read: clear vectors derived from
+                            // text that is no longer present, but only if the
+                            // file version the queue read is still current.
+                            match db.finish_empty_embedding_node(node_id, modified, size) {
+                                Ok(removed) => {
+                                    retry_attempts.remove(&node_id);
+                                    processed_in_pass += 1;
+                                    if removed {
+                                        let mut store = unit_store.write();
+                                        if store.has_units_for_node(node_id) {
+                                            let ids = HashSet::from([node_id]);
+                                            store.remove_units_for_nodes(&ids);
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    // Keep the node excluded so a failing DB
+                                    // cleanup cannot spin or starve other files.
+                                    excluded.insert(node_id);
+                                }
+                            }
+                            continue;
                         };
 
                         let content_hash = format!("{:x}", fnv_hash(&content));
@@ -236,6 +318,8 @@ impl EmbeddingQueue {
                                 computed
                             };
 
+                        retry_attempts.remove(&node_id);
+                        processed_in_pass += 1;
                         batch_node_ids.push(node_id);
                         for (start, end, vec) in chunks_with_vectors.iter() {
                             batch_units.push((

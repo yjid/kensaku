@@ -5,6 +5,12 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Interrupted reads and background workers no longer lose or strand indexed content.**
+  Failed or cancelled extraction keeps its previous text and pending flag, retries are
+  bounded, watcher workers stop and flush cleanly, and embedding queue errors cannot
+  starve other files.
+
 ## [1.0.21] — 2026-12-27
 
 ### Added

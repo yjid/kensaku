@@ -26,6 +26,9 @@ const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 static REGISTRY: OnceLock<RwLock<Vec<ExternalExtractor>>> = OnceLock::new();
 static FAILURES: OnceLock<Mutex<VecDeque<(PathBuf, String)>>> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+
 fn registry() -> &'static RwLock<Vec<ExternalExtractor>> {
     REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
 }
@@ -526,11 +529,9 @@ fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
     struct TempDir {
         dir: PathBuf,

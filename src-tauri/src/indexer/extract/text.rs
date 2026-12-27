@@ -30,35 +30,48 @@ pub(crate) fn decode_utf16_bom(buffer: &[u8]) -> Option<String> {
 }
 
 pub fn extract_text(path: &Path, max_bytes: usize) -> Option<String> {
+    extract_text_checked(path, max_bytes).0
+}
+
+/// Like [`extract_text`], plus whether opening or reading the file failed.
+/// A failed read must keep prior indexed text and retry, rather than looking
+/// like a definitive empty text file.
+pub fn extract_text_checked(path: &Path, max_bytes: usize) -> (Option<String>, bool) {
     let markdown = super::markdown::is_markdown(path);
-    let text = read_text(path, max_bytes, !markdown)?;
-    Some(if markdown {
-        super::markdown::strip(&text)
-    } else {
-        text
-    })
+    match read_text(path, max_bytes, !markdown) {
+        Ok(Some(text)) => {
+            let text = if markdown {
+                super::markdown::strip(&text)
+            } else {
+                text
+            };
+            (Some(text), false)
+        }
+        Ok(None) => (None, false),
+        Err(_) => (None, true),
+    }
 }
 
 /// Reuse the existing bounded decoder; markup cleanup needs source indentation
 /// and metadata intact. Ordinary text retains its historical cleanup.
-fn read_text(path: &Path, max_bytes: usize, plain: bool) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+fn read_text(path: &Path, max_bytes: usize, plain: bool) -> std::io::Result<Option<String>> {
+    let mut file = File::open(path)?;
     let mut buffer = Vec::new();
     let mut handle = (&mut file).take(max_bytes as u64);
-    handle.read_to_end(&mut buffer).ok()?;
+    handle.read_to_end(&mut buffer)?;
 
     if buffer.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // 1. UTF-16 with a byte-order mark (BOM)
     if let Some(s) = decode_utf16_bom(&buffer) {
-        return Some(if plain { clean_text(&s) } else { s });
+        return Ok(Some(if plain { clean_text(&s) } else { s }));
     }
 
     // 2. Reject binary files (null bytes in first 1024 bytes)
     if buffer.iter().take(1024).any(|&b| b == 0) {
-        return None;
+        return Ok(None);
     }
 
     // 3. UTF-8 decoding
@@ -72,21 +85,33 @@ fn read_text(path: &Path, max_bytes: usize, plain: bool) -> Option<String> {
 
     // 4. Markdown frontmatter stripping
     if plain {
-        Some(clean_text(&strip_markdown_frontmatter(&raw_text)))
+        Ok(Some(clean_text(&strip_markdown_frontmatter(&raw_text))))
     } else {
-        Some(raw_text.trim_start_matches('\u{feff}').replace('\0', ""))
+        Ok(Some(
+            raw_text.trim_start_matches('\u{feff}').replace('\0', ""),
+        ))
     }
 }
 
 pub fn extract_rtf(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+    extract_rtf_checked(path, max_bytes).0
+}
+
+/// Like [`extract_rtf`], plus whether opening or reading the file failed.
+pub fn extract_rtf_checked(path: &Path, max_bytes: usize) -> (Option<String>, bool) {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(_) => return (None, true),
+    };
     let mut buffer = Vec::new();
     let mut handle = (&mut file).take(max_bytes as u64);
-    handle.read_to_end(&mut buffer).ok()?;
+    if handle.read_to_end(&mut buffer).is_err() {
+        return (None, true);
+    }
 
     let raw = String::from_utf8_lossy(&buffer);
     if !raw.starts_with("{\\rtf") {
-        return None;
+        return (None, false);
     }
 
     // Simple RTF text stripper: remove \{ ... \} control groups and \control words
@@ -129,9 +154,9 @@ pub fn extract_rtf(path: &Path, max_bytes: usize) -> Option<String> {
 
     let trimmed = text_out.trim().to_string();
     if trimmed.is_empty() {
-        None
+        (None, false)
     } else {
-        Some(trimmed)
+        (Some(trimmed), false)
     }
 }
 
