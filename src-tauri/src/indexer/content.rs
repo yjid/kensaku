@@ -1255,6 +1255,8 @@ pub fn is_plain_text_extension(ext_opt: Option<&str>) -> bool {
         "md",
         "markdown",
         "rst",
+        "org",
+        "adoc",
         "tex",
         "log",
         "diff",
@@ -1448,6 +1450,9 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "diff",
         "patch",
         "tex",
+        "rst",
+        "org",
+        "adoc",
         "graphql",
         "proto",
         // Documents & Office (PR 5)
@@ -2259,6 +2264,39 @@ mod tests {
             );
         }
         assert!(!is_plain_text_extension(None));
+    }
+
+    #[test]
+    fn markup_extensions_are_indexed_and_plain_text() {
+        for extension in ["rst", "org", "adoc", "RST", "Org", "ADOC"] {
+            assert!(
+                is_plain_text_extension(Some(extension)),
+                "{extension} must be treated as plain text"
+            );
+            assert!(
+                is_indexable_extension(Some(extension)),
+                "{extension} must be indexed"
+            );
+        }
+    }
+
+    #[test]
+    fn markup_snippets_read_file_contents() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for extension in ["rst", "org", "adoc"] {
+            let path = std::env::temp_dir().join(format!(
+                "kensaku-markup-snippet-{}-{nanos}.{extension}",
+                std::process::id()
+            ));
+            fs::write(&path, "Heading\nfirst line\nneedle in markup\nlast line\n").unwrap();
+            let snippet = snippet_for_path(&path, "needle");
+            let _ = fs::remove_file(&path);
+            let snippet = snippet.expect("markup snippet");
+            assert!(snippet.contains("needle in markup"), "got: {snippet}");
+        }
     }
 
     #[test]

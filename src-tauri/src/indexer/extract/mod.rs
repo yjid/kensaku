@@ -326,7 +326,7 @@ pub fn sniff_format(path: &Path) -> DocumentFormat {
         "parquet" => DocumentFormat::Parquet,
         "txt" | "md" | "markdown" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "json"
         | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "c" | "cpp" | "h" | "java"
-        | "sh" | "log" | "sql" => DocumentFormat::PlainText,
+        | "sh" | "log" | "sql" | "rst" | "org" | "adoc" => DocumentFormat::PlainText,
 
         _ => DocumentFormat::Unknown,
     }
@@ -1084,6 +1084,20 @@ mod tests {
             }
             assert!(!document.text.contains("https://example.com"));
             assert!(!document.text.contains("```"));
+        }
+    }
+
+    #[test]
+    fn markup_extensions_use_plain_text_dispatch() {
+        for extension in ["rst", "org", "adoc"] {
+            let file = TempFile::new(extension, b"Heading\nneedle in markup\n");
+            assert_eq!(sniff_format(&file.path), DocumentFormat::PlainText);
+            let document = extract(&file.path).0.unwrap();
+            assert!(
+                document.text.contains("needle in markup"),
+                "{extension}: got {}",
+                document.text
+            );
         }
     }
 

@@ -12,6 +12,9 @@ versioning: [SemVer](https://semver.org/).
 - **Scoop installation for Windows portable builds.** The project bucket supports
   x64 and ARM64, verifies the release ZIP's SHA-256, and preserves Kensaku's
   settings and index across `scoop update`.
+- **reStructuredText, Org, and AsciiDoc files are searchable.** `.rst`, `.org`,
+  and `.adoc` files are now indexed, so their contents appear in search results
+  with snippets.
 
 ### Fixed
 - **One unreadable folder no longer stops live updates for the folders after
