@@ -3,6 +3,7 @@
     "folder": "Folder"
   },
   "loadingMore": "Loading more",
+  "listboxLabel": "Search results",
   "duplicates": {
     "title": "Duplicates",
     "subtitle": "Exact-content matches and near-identical images. Review only — delete in your file manager.",

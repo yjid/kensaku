@@ -14,6 +14,8 @@
   "resultCount_few": "{{count}} результата",
   "resultCount_many": "{{count}} результатов",
   "resultCount_other": "{{count}} результата",
+  "emptyResults": "Нет результатов",
+  "screenReaderResult": "Результат {{position}} из {{count}}: {{name}}",
   "modes": {
     "ranked": "По релевантности",
     "exhaustive": "Полный перебор"

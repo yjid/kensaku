@@ -16,6 +16,9 @@ import type { SelectMods } from "../lib/selection";
 export type ResultView = "grid" | "list";
 
 interface ResultItemProps {
+  id?: string;
+  ariaPosInSet?: number;
+  ariaSetSize?: number;
   result: SearchResult;
   query: string;
   index: number;
@@ -30,7 +33,19 @@ interface ResultItemProps {
 }
 
 export const ResultItem = React.memo<ResultItemProps>(
-  ({ result, query, index, isSelected, onSelect, onOpen, onContextMenu, showThumbs }) => {
+  ({
+    id,
+    ariaPosInSet,
+    ariaSetSize,
+    result,
+    query,
+    index,
+    isSelected,
+    onSelect,
+    onOpen,
+    onContextMenu,
+    showThumbs,
+  }) => {
     const { t } = useTranslation("common");
     const imageEligible = Boolean(showThumbs) && !result.is_dir && isThumbImage(result.filename);
     const { src: thumbSrc, failed: thumbFailed } = useThumbnail(result.path, imageEligible);
@@ -44,7 +59,9 @@ export const ResultItem = React.memo<ResultItemProps>(
 
     return (
       <button
+        id={id}
         type="button"
+        role="option"
         onMouseDown={(e) => {
           if (e.shiftKey) e.preventDefault();
         }}
@@ -65,6 +82,8 @@ export const ResultItem = React.memo<ResultItemProps>(
           e.dataTransfer.setData("text/uri-list", `file://${result.path}`);
         }}
         aria-selected={isSelected}
+        aria-posinset={ariaPosInSet}
+        aria-setsize={ariaSetSize}
         title={result.path}
         style={{ ["--stagger-delay" as string]: `${Math.min(index, 11) * 28}ms` }}
         className="group card-in flex h-full w-full flex-col text-left outline-none"
@@ -107,5 +126,8 @@ export const ResultItem = React.memo<ResultItemProps>(
     prev.isSelected === next.isSelected &&
     prev.query === next.query &&
     prev.index === next.index &&
+    prev.id === next.id &&
+    prev.ariaPosInSet === next.ariaPosInSet &&
+    prev.ariaSetSize === next.ariaSetSize &&
     prev.showThumbs === next.showThumbs,
 );

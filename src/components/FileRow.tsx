@@ -20,15 +20,21 @@ export interface FileRowItem {
 export const FILE_ROW_HEIGHT = 52;
 
 export const FileRow = React.memo(function FileRow({
+  id,
   item,
   query = "",
   selected = false,
+  ariaPosInSet,
+  ariaSetSize,
   showThumbs = false,
   onSelect,
   onOpen,
   onContextMenu,
 }: {
+  id?: string;
   item: FileRowItem;
+  ariaPosInSet?: number;
+  ariaSetSize?: number;
   query?: string;
   selected?: boolean;
   showThumbs?: boolean;
@@ -44,8 +50,11 @@ export const FileRow = React.memo(function FileRow({
 
   return (
     <div
-      role="row"
+      id={id}
+      role="option"
       aria-selected={selected}
+      aria-posinset={ariaPosInSet}
+      aria-setsize={ariaSetSize}
       title={item.path}
       onMouseDown={(e) => {
         if (e.shiftKey) e.preventDefault();

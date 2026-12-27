@@ -16,6 +16,10 @@ versioning: [SemVer](https://semver.org/).
   settings and index across `scoop update`.
 
 ### Fixed
+- **Search results now work with screen readers** (#300). The search box is a
+  combobox linked to the results listbox with active-descendant tracking, and
+  the selected result and result count are announced as keyboard navigation
+  moves through the list.
 - **Searching while indexing no longer freezes the app** (#206). Extraction
   workers paused for a running search on the same threads that search needed, so
   each could wait for the other forever. Pausing indexing could block search the

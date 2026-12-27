@@ -27,7 +27,7 @@ import { DetailsDialog } from "./components/DetailsDialog";
 import { SearchBar } from "./components/SearchBar";
 import { CategoryChips } from "./components/CategoryChips";
 import { ResultControls } from "./components/ResultControls";
-import { VirtualGrid } from "./components/VirtualGrid";
+import { RESULTS_LISTBOX_ID, VirtualGrid, resultOptionId } from "./components/VirtualGrid";
 import { FileRow } from "./components/FileRow";
 import { rangeSelect, toggle, type SelectMods } from "./lib/selection";
 import { normalizeTheme } from "./hooks/useTheme";
@@ -118,6 +118,7 @@ function App() {
   const [facets, setFacets] = useState<Facets | undefined>(undefined);
   const [home, setHome] = useState<HomeData | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [searchPending, setSearchPending] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveName, setSaveName] = useState("");
   const [facetInclude, setFacetInclude] = useState<Set<string>>(new Set());
@@ -375,6 +376,7 @@ function App() {
 
     const trimmed = query.trim();
     if (trimmed === "") {
+      setSearchPending(false);
       resultsQueryRef.current = "";
       resultsGenRef.current += 1;
       setResults([]);
@@ -388,6 +390,7 @@ function App() {
     }
 
     if (query.trim().startsWith("/")) {
+      setSearchPending(false);
       resultsQueryRef.current = "";
       resultsGenRef.current += 1;
       setResults([]);
@@ -398,8 +401,9 @@ function App() {
       return;
     }
 
+    const seq = ++currentSeqRef.current;
+    setSearchPending(true);
     const timer = setTimeout(async () => {
-      const seq = ++currentSeqRef.current;
       queryRef.current = query;
       try {
         const res = await invoke<SearchResponse>("search", { query: query.trim(), sort });
@@ -431,6 +435,7 @@ function App() {
           resultsQueryRef.current = query.trim();
           resultsSortRef.current = sort;
           resultsGenRef.current += 1;
+          setSearchPending(false);
           setResults(merged);
           setTotal(res.total ?? merged.length);
           setActiveFilters(res.active_filters);
@@ -910,6 +915,12 @@ function App() {
   // as search results (no snippet, FileName match) so preview, details and
   // open all share one code path with the search list.
   const hasQuery = query.trim() !== "";
+  const hasChipFilter = facetInclude.size > 0 || facetExclude.size > 0;
+  const announcementCount = hasChipFilter
+    ? displayResults.length
+    : total > results.length
+      ? total
+      : results.length;
   const homeNavList = useMemo(
     () =>
       (home?.recent ?? []).slice(0, 18).map((item) => ({
@@ -925,6 +936,17 @@ function App() {
     [home],
   );
   const navList = hasQuery ? displayResults : homeNavList;
+  const selectedResult =
+    hasQuery && selectedIndex >= 0 && selectedIndex < displayResults.length
+      ? displayResults[selectedIndex]
+      : undefined;
+
+  // Keep the keyboard cursor valid when a result set shrinks beneath it.
+  useEffect(() => {
+    if (displayResults.length > 0 && selectedIndex >= displayResults.length) {
+      setSelectedIndex(displayResults.length - 1);
+    }
+  }, [displayResults.length, selectedIndex]);
 
   const pickRow = useCallback(
     (idx: number, mods?: SelectMods) => {
@@ -1409,6 +1431,15 @@ function App() {
                 onFocusInput={() => {}}
                 resultCount={results.length}
                 total={total}
+                listboxId={RESULTS_LISTBOX_ID}
+                listExpanded={rowsAreCurrent && displayResults.length > 0}
+                activeOptionId={
+                  rowsAreCurrent && selectedResult ? resultOptionId(selectedIndex) : undefined
+                }
+                activeOptionLabel={rowsAreCurrent ? selectedResult?.filename : undefined}
+                activeOptionIndex={rowsAreCurrent ? selectedIndex : undefined}
+                announcementCount={announcementCount}
+                emptyReady={noResults && rowsAreCurrent && !searchPending}
                 trailing={
                   <button
                     type="button"
@@ -1567,6 +1598,7 @@ function App() {
                 >
                   {displayResults.length > 0 ? (
                     <VirtualGrid
+                      listboxId={RESULTS_LISTBOX_ID}
                       items={displayResults}
                       getKey={(res) => res.path}
                       cardHeight={(w) => w * 0.625 + 56}
@@ -1582,6 +1614,9 @@ function App() {
                       renderItem={(res, idx) =>
                         view === "list" ? (
                           <FileRow
+                            id={resultOptionId(idx)}
+                            ariaPosInSet={idx + 1}
+                            ariaSetSize={announcementCount}
                             item={{ path: res.path, filename: res.filename, file_size: res.file_size, modified: res.modified, is_dir: res.is_dir }}
                             query={query}
                             selected={isRowSelected(res.path, idx)}
@@ -1592,6 +1627,9 @@ function App() {
                           />
                         ) : (
                           <ResultItem
+                            id={resultOptionId(idx)}
+                            ariaPosInSet={idx + 1}
+                            ariaSetSize={announcementCount}
                             result={res}
                             query={query}
                             index={idx}

@@ -12,6 +12,8 @@
   "resultCount": "{{count}} 条结果",
   "resultCount_one": "{{count}} 条结果",
   "resultCount_other": "{{count}} 条结果",
+  "emptyResults": "没有结果",
+  "screenReaderResult": "第 {{position}} 个结果，共 {{count}} 个：{{name}}",
   "modes": {
     "ranked": "相关度",
     "exhaustive": "穷举"

@@ -18,6 +18,10 @@ const OVERSCAN_ROWS = 4;
  *  separates the grid from the query. */
 const PAD_Y = 6;
 
+/** Shared ARIA wiring between the search input and its virtualized listbox. */
+export const RESULTS_LISTBOX_ID = "search-results-listbox";
+export const resultOptionId = (index: number) => `search-result-option-${index}`;
+
 export interface VirtualGridProps<T> {
   items: T[];
   getKey: (item: T, index: number) => string;
@@ -36,6 +40,8 @@ export interface VirtualGridProps<T> {
   containerRef?: React.RefObject<HTMLDivElement | null>;
   /** Space reserved at the top for a bar that floats over the content. */
   insetTop?: number;
+  /** ID for the listbox that exposes the results to assistive technology. */
+  listboxId?: string;
 }
 
 export function VirtualGrid<T>({
@@ -52,6 +58,7 @@ export function VirtualGrid<T>({
   list = false,
   containerRef,
   insetTop = 0,
+  listboxId = RESULTS_LISTBOX_ID,
 }: VirtualGridProps<T>) {
   const { t } = useTranslation("results");
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -117,15 +124,24 @@ export function VirtualGrid<T>({
     setScrollTop((prev) => (Math.abs(prev - next) >= rowH / 2 ? next : prev));
   };
 
+  // The selected option must exist in the DOM while aria-activedescendant
+  // references it, even if it is outside the current virtual window.
+  const selectedRow =
+    selectedIndex >= 0 && selectedIndex < items.length ? Math.floor(selectedIndex / cols) : -1;
+  const rowNumbers: number[] = [];
+  for (let row = startRow; row <= endRow; row++) rowNumbers.push(row);
+  if (selectedRow >= 0 && !rowNumbers.includes(selectedRow)) rowNumbers.push(selectedRow);
+  rowNumbers.sort((a, b) => a - b);
+
   const rows: React.ReactNode[] = [];
-  for (let row = startRow; row <= endRow; row++) {
+  for (const row of rowNumbers) {
     const cells: React.ReactNode[] = [];
     for (let col = 0; col < cols; col++) {
       const index = row * cols + col;
       if (index >= items.length) break;
       const item = items[index];
       cells.push(
-        <div key={getKey(item, index)} data-index={index} className="min-w-0">
+        <div key={getKey(item, index)} data-index={index} role="presentation" className="min-w-0">
           {renderItem(item, index)}
         </div>,
       );
@@ -133,6 +149,7 @@ export function VirtualGrid<T>({
     rows.push(
       <div
         key={row}
+        role="presentation"
         className="grid"
         style={{
           gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
@@ -150,10 +167,19 @@ export function VirtualGrid<T>({
   }
 
   return (
-    <div ref={setRefs} onScroll={onScroll} className="relative min-h-0 flex-1 overflow-y-auto">
+    <div
+      ref={setRefs}
+      onScroll={onScroll}
+      role="listbox"
+      id={listboxId}
+      aria-label={t("listboxLabel")}
+      aria-multiselectable="true"
+      aria-busy={loading || undefined}
+      className="relative min-h-0 flex-1 overflow-y-auto"
+    >
       <div style={{ height: contentHeight, position: "relative" }}>{rows}</div>
       {loading && (
-        <div className="pointer-events-none sticky bottom-3 flex justify-center">
+        <div aria-hidden="true" className="pointer-events-none sticky bottom-3 flex justify-center">
           <span className="elevated fade-in t-meta !rounded-full px-3 py-1 text-muted">{t("loadingMore")}</span>
         </div>
       )}
