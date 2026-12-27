@@ -14,6 +14,11 @@ versioning: [SemVer](https://semver.org/).
   settings and index across `scoop update`.
 
 ### Fixed
+- **Dialogs now announce themselves to screen readers** (#298). The preview and
+  details dialogs had `role="dialog"` but no `aria-modal="true"`, and the help
+  and duplicates dialogs had neither a dialog role nor an accessible name. All
+  four now expose the dialog role, modal state, and a name taken from their
+  visible title.
 - **Searching while indexing no longer freezes the app** (#206). Extraction
   workers paused for a running search on the same threads that search needed, so
   each could wait for the other forever. Pausing indexing could block search the

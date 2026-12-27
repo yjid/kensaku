@@ -69,10 +69,15 @@ export function DuplicatesModal({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="absolute inset-0 z-50 flex flex-col bg-bg">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="duplicates-dialog-title"
+      className="absolute inset-0 z-50 flex flex-col bg-bg"
+    >
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-line px-5">
         <div>
-          <h1 className="text-[15px] font-semibold tracking-tight text-fg">{t("duplicates.title")}</h1>
+          <h1 id="duplicates-dialog-title" className="text-[15px] font-semibold tracking-tight text-fg">{t("duplicates.title")}</h1>
           <p className="text-[12px] text-muted">{t("duplicates.subtitle")}</p>
         </div>
         <button
