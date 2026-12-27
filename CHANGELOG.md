@@ -12,6 +12,8 @@ versioning: [SemVer](https://semver.org/).
 - **Scoop installation for Windows portable builds.** The project bucket supports
   x64 and ARM64, verifies the release ZIP's SHA-256, and preserves Kensaku's
   settings and index across `scoop update`.
+- **Subtitle search.** `.srt` and `.vtt` files are indexed and read as plain text
+  (#294), so matches show up in content search and snippets.
 
 ### Fixed
 - **Searching while indexing no longer freezes the app** (#206). Extraction

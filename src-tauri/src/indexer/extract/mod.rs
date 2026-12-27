@@ -326,7 +326,7 @@ pub fn sniff_format(path: &Path) -> DocumentFormat {
         "parquet" => DocumentFormat::Parquet,
         "txt" | "md" | "markdown" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "json"
         | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "c" | "cpp" | "h" | "java"
-        | "sh" | "log" | "sql" => DocumentFormat::PlainText,
+        | "sh" | "log" | "sql" | "srt" | "vtt" => DocumentFormat::PlainText,
 
         _ => DocumentFormat::Unknown,
     }
@@ -1084,6 +1084,25 @@ mod tests {
             }
             assert!(!document.text.contains("https://example.com"));
             assert!(!document.text.contains("```"));
+        }
+    }
+
+    #[test]
+    fn subtitle_files_sniff_and_extract_as_plain_text() {
+        for (extension, source) in [
+            (
+                "srt",
+                "1\n00:00:01,000 --> 00:00:02,000\nThe lighthouse keeps the answer\n",
+            ),
+            (
+                "vtt",
+                "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nThe lighthouse keeps the answer\n",
+            ),
+        ] {
+            let file = TempFile::new(extension, source.as_bytes());
+            assert_eq!(sniff_format(&file.path), DocumentFormat::PlainText);
+            let document = extract(&file.path).0.unwrap();
+            assert!(document.text.contains("The lighthouse keeps the answer"));
         }
     }
 
