@@ -1294,13 +1294,33 @@ impl SearchDispatcher {
         if (!bm25_groups.is_empty() || !regex_patterns.is_empty())
             && let Some(c_index) = content_index
         {
-            let outcome = c_index.search_groups_filtered_query(
+            let mut outcome = c_index.search_groups_filtered_query(
                 &bm25_groups,
                 &regex_patterns,
                 limit * 3,
                 scope_prefix.as_deref(),
                 &pushdown_filters,
             );
+            let has_quoted_near_operand = has_near
+                && parsed.proximity.iter().any(|&(i, j, _)| {
+                    [i, j].into_iter().any(|idx| {
+                        let term = &parsed.terms[idx];
+                        term.field != TermField::Name
+                            && (term.phrase || is_hyphenated_identifier(&term.text))
+                    })
+                });
+            if has_quoted_near_operand {
+                // A sloppy phrase can spend its slop inside a quoted phrase, so
+                // a phrase in one place and loose words near the other operand
+                // elsewhere would still match. Require one occurrence for both.
+                let terms = &parsed.terms;
+                let proximity = &parsed.proximity;
+                outcome.matches.retain(|cm| {
+                    c_index.get_stored_text(&cm.path).is_none_or(|text| {
+                        near_pairs_share_phrase_occurrence(&text, terms, proximity)
+                    })
+                });
+            }
             parsed.hints.extend(outcome.hints);
             for (rank, cm) in outcome.matches.into_iter().enumerate() {
                 bm25_ranks.insert(cm.path, rank + 1);
@@ -1959,6 +1979,52 @@ impl CandidateSet {
     fn contains(&self, index: usize) -> bool {
         self.all || self.indices.contains(&index)
     }
+}
+
+/// True when every `near[n]` pair is witnessed by a single occurrence of each
+/// operand: a quoted phrase's tokens must be adjacent, and the other operand
+/// must sit within `n` tokens of that same occurrence. Tantivy's sloppy phrase
+/// alone can spend its slop inside the phrase, letting a phrase in one place
+/// and loose words near the other operand elsewhere match.
+fn near_pairs_share_phrase_occurrence(
+    text: &str,
+    terms: &[Term],
+    proximity: &[(usize, usize, u32)],
+) -> bool {
+    let haystack = kensaku_tokens(text);
+    let positions = |idx: usize| -> Vec<(usize, usize)> {
+        let needle = kensaku_tokens(&terms[idx].text);
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return Vec::new();
+        }
+        haystack
+            .windows(needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == needle.as_slice())
+            .map(|(start, _)| (start, start + needle.len() - 1))
+            .collect()
+    };
+    proximity.iter().all(|&(i, j, distance)| {
+        let left = positions(i);
+        let right = positions(j);
+        if left.is_empty() || right.is_empty() {
+            return true; // Degenerate operand; let the BM25 tier decide.
+        }
+        let gap = |(start_a, end_a): (usize, usize), (start_b, end_b): (usize, usize)| {
+            if start_b > end_a {
+                start_b - end_a - 1
+            } else if start_a > end_b {
+                start_a - end_b - 1
+            } else {
+                0
+            }
+        };
+        left.iter().any(|&a| {
+            right
+                .iter()
+                .any(|&b| gap(a, b) <= distance as usize)
+        })
+    })
 }
 
 /// One operand of a `near[n]` proximity expression.
@@ -3652,6 +3718,49 @@ mod tests {
             .map(|result| result.path.as_str())
             .collect();
         assert_eq!(paths, vec!["/tmp/kensaku/near-phrase/good.txt"]);
+    }
+
+    #[test]
+    fn quoted_phrase_near_uses_the_same_occurrence() {
+        let temp = temp_index("near-phrase-occurrence");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/near-phrase-occurrence/split.txt",
+                "split.txt",
+                "alpha beta one two three four alpha x beta gamma",
+            ),
+            (
+                "/tmp/kensaku/near-phrase-occurrence/near.txt",
+                "near.txt",
+                "alpha beta x gamma",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .unwrap();
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" near[3] gamma",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/tmp/kensaku/near-phrase-occurrence/near.txt"]);
     }
 
     #[test]
