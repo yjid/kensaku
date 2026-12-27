@@ -1501,6 +1501,8 @@ pub fn is_plain_text_extension(ext_opt: Option<&str>) -> bool {
         "markdown",
         "rst",
         "tex",
+        "srt",
+        "vtt",
         "log",
         "diff",
         "patch",
@@ -1693,6 +1695,8 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "diff",
         "patch",
         "tex",
+        "srt",
+        "vtt",
         "graphql",
         "proto",
         // Documents & Office (PR 5)
@@ -2526,6 +2530,37 @@ mod tests {
             );
         }
         assert!(!is_plain_text_extension(None));
+    }
+
+    #[test]
+    fn subtitle_extensions_are_plain_text_and_indexable() {
+        for extension in ["srt", "vtt", "SRT", "VTT"] {
+            assert!(is_plain_text_extension(Some(extension)));
+            assert!(is_indexable_extension(Some(extension)));
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for (extension, source) in [
+            (
+                "srt",
+                "1\n00:00:01,000 --> 00:00:02,000\nThe lighthouse keeps the answer\n",
+            ),
+            (
+                "vtt",
+                "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nThe lighthouse keeps the answer\n",
+            ),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "kensaku-subtitle-snippet-{}-{nanos}.{extension}",
+                std::process::id()
+            ));
+            fs::write(&path, source).unwrap();
+            let snippet = snippet_for_path(&path, "lighthouse").expect("subtitle snippet");
+            assert!(snippet.contains("The lighthouse keeps the answer"));
+            let _ = fs::remove_file(&path);
+        }
     }
 
     #[test]
