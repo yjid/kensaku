@@ -21,6 +21,21 @@ fn is_escape(chars: &[char], i: usize) -> bool {
 }
 
 pub fn tokenize(input: &str) -> Vec<Token> {
+    tokenize_spanned(input)
+        .into_iter()
+        .map(|(token, _)| token)
+        .collect()
+}
+
+/// Like [`tokenize`], with the byte range each token covers in `input`
+/// (a leading `-` and any quotes or parentheses included).
+pub fn tokenize_spanned(input: &str) -> Vec<(Token, std::ops::Range<usize>)> {
+    let mut spanned = Vec::new();
+    let offsets: Vec<usize> = input
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(input.len()))
+        .collect();
     let mut tokens = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
@@ -34,6 +49,8 @@ pub fn tokenize(input: &str) -> Vec<Token> {
         if i >= len {
             break;
         }
+        let token_start = i;
+        let pushed = tokens.len();
 
         let negated = if chars[i] == '-' && i + 1 < len && !chars[i + 1].is_whitespace() {
             i += 1;
@@ -60,6 +77,9 @@ pub fn tokenize(input: &str) -> Vec<Token> {
                 tokens.push(Token::NegatedQuoted(text));
             } else {
                 tokens.push(Token::Quoted(text));
+            }
+            if let Some(token) = tokens.pop() {
+                spanned.push((token, offsets[token_start]..offsets[i]));
             }
             continue;
         }
@@ -135,9 +155,14 @@ pub fn tokenize(input: &str) -> Vec<Token> {
                 tokens.push(Token::Word(trimmed_word));
             }
         }
+        if tokens.len() > pushed
+            && let Some(token) = tokens.pop()
+        {
+            spanned.push((token, offsets[token_start]..offsets[i]));
+        }
     }
 
-    tokens
+    spanned
 }
 
 #[cfg(test)]
@@ -172,6 +197,20 @@ mod tests {
             tokenize(r#""C:\Temp""#),
             vec![Token::Quoted(r"C:\Temp".to_string())]
         );
+    }
+
+    #[test]
+    fn spans_cover_each_token_as_written() {
+        let input = r#"(src/ -in:"a b" né re:"\d" x)"#;
+        let spans: Vec<&str> = tokenize_spanned(input)
+            .into_iter()
+            .map(|(_, span)| &input[span])
+            .collect();
+        assert_eq!(
+            spans,
+            vec!["(src/", r#"-in:"a b""#, "né", r#"re:"\d""#, "x)"]
+        );
+        assert_eq!(tokenize(input).len(), spans.len());
     }
 
     #[test]

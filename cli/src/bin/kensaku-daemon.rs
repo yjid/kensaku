@@ -443,7 +443,16 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                 // own files from the app.
                 let policy = (method == "search").then(|| agent_policy(manager));
                 let query = match policy.as_ref() {
-                    Some(policy) => policy.scope_query(query),
+                    // Folder names resolve against the index this search
+                    // runs on. The guard is dropped before the search takes
+                    // the lock again.
+                    Some(policy) => {
+                        let metadata = manager.metadata.read();
+                        policy.scope_query_in(
+                            query,
+                            kensaku_lib::agent::FolderNames::Index(&metadata),
+                        )
+                    }
                     None => Ok(query.to_string()),
                 };
                 query.and_then(|query| {

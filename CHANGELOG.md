@@ -5,6 +5,15 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **An agent query that starts with a short folder name works inside a scope**
+  (#305). With `agent_scoped_roots` set, `src/ needle` was checked as a path
+  under the directory Kensaku ran in, while search finds the folder by name in
+  the index, so a `src` folder inside the roots was rejected. The name is now
+  resolved through the same index lookup search uses and accepted only when it
+  names exactly one folder inside the roots; a name that resolves outside them,
+  matches several folders, or is not indexed is still rejected.
+
 ## [1.0.21] — 2026-12-27
 
 ### Added

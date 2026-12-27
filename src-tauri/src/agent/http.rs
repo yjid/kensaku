@@ -475,7 +475,7 @@ fn handle_rest_search(request: &Request, state: &HttpState) -> HttpResponse {
             Ok(policy) => policy,
             Err(error) => return json!({"error": error}),
         };
-        let query = match policy.scope_query(&query) {
+        let query = match policy.scope_query_in(&query, session.folder_names()) {
             Ok(query) => query,
             Err(error) => return json!({"error": error}),
         };
