@@ -163,6 +163,44 @@ impl MetadataDb {
             );
         }
 
+        // Notebooks were saved as content_pending = 0 before the `.ipynb`
+        // extractor existed, so the crawl would skip them as unchanged. Queue
+        // those rows once; marking every format pending would re-read OCR content.
+        let ipynb_backfilled: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'ipynb_backfill_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if ipynb_backfilled.is_none() {
+            // Queue the rows and record the marker atomically. If the UPDATE
+            // fails (for example while another connection holds the write
+            // lock), the marker must not be committed, or later launches would
+            // skip the backfill forever.
+            let queued = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("Failed to start notebook backfill: {}", e))
+                .and_then(|tx| {
+                    tx.execute(
+                        "UPDATE nodes SET content_pending = 1, retry_count = 0, indexed_gen = 0
+                         WHERE is_dir = 0 AND lower(extension) = 'ipynb'",
+                        [],
+                    )
+                    .map_err(|e| format!("Failed to queue notebooks for extraction: {}", e))?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('ipynb_backfill_v1', '1')",
+                        [],
+                    )
+                    .map_err(|e| format!("Failed to record notebook backfill: {}", e))?;
+                    tx.commit()
+                        .map_err(|e| format!("Failed to commit notebook backfill: {}", e))
+                });
+            if let Err(error) = queued {
+                eprintln!("[Kensaku] Metadata notebook backfill deferred: {}", error);
+            }
+        }
+
         // Must run after the `dev`/`ino` columns are guaranteed to exist.
         if let Err(e) = conn.execute(
             "CREATE INDEX IF NOT EXISTS nodes_dev_ino ON nodes(dev, ino)",
@@ -1906,6 +1944,145 @@ mod tests {
             reloaded.content_pending,
             "upsert must not reset a pending flag"
         );
+    }
+
+    #[test]
+    fn upgrade_backfills_existing_ipynb_rows_once() {
+        let mut temp = TempDb::new("ipynb-backfill");
+        let notebook = temp.dir.join("analysis.ipynb");
+        let notes = temp.dir.join("notes.txt");
+        {
+            let db = temp.db();
+            db.upsert(&entry(&notebook, false))
+                .expect("insert notebook");
+            db.upsert(&entry(&notes, false)).expect("insert notes");
+            db.clear_content_pending(&notebook).expect("clear pending");
+            // Simulate a metadata database created before the notebook
+            // extractor: the migration marker is absent and the row is done.
+            db.conn
+                .lock()
+                .execute_batch(
+                    "DELETE FROM meta WHERE key = 'ipynb_backfill_v1';
+                     UPDATE nodes SET indexed_gen = 1;",
+                )
+                .expect("prepare pre-upgrade state");
+        }
+        temp.db.take();
+
+        let db = MetadataDb::open_at(&temp.dir.join("metadata.db")).expect("reopen database");
+        let loaded = db.load_all().expect("load nodes");
+        assert!(
+            loaded
+                .iter()
+                .find(|e| e.path == notebook)
+                .expect("notebook row")
+                .content_pending,
+            "existing notebook should be queued for extraction on upgrade"
+        );
+        assert!(
+            !loaded
+                .iter()
+                .find(|e| e.path == notes)
+                .expect("notes row")
+                .content_pending,
+            "unrelated files should stay untouched"
+        );
+        let indexed_gen: i64 = db
+            .conn
+            .lock()
+            .query_row(
+                "SELECT indexed_gen FROM nodes WHERE path = ?1",
+                params![notebook.to_string_lossy()],
+                |row| row.get(0),
+            )
+            .expect("query indexed_gen");
+        assert_eq!(
+            indexed_gen, 0,
+            "backfilled notebooks must also be eligible for later embedding"
+        );
+
+        // The once-only marker prevents every later launch from re-queuing it.
+        db.clear_content_pending(&notebook).expect("clear again");
+        drop(db);
+        let reopened = MetadataDb::open_at(&temp.dir.join("metadata.db")).expect("reopen again");
+        let loaded = reopened.load_all().expect("load nodes again");
+        assert!(
+            !loaded
+                .iter()
+                .find(|e| e.path == notebook)
+                .expect("notebook row")
+                .content_pending,
+            "the notebook backfill must only run once"
+        );
+        temp.db = Some(reopened);
+    }
+
+    #[test]
+    fn failed_ipynb_backfill_leaves_marker_absent_for_retry() {
+        let mut temp = TempDb::new("ipynb-backfill-failure");
+        let notebook = temp.dir.join("analysis.ipynb");
+        {
+            let db = temp.db();
+            db.upsert(&entry(&notebook, false))
+                .expect("insert notebook");
+            db.clear_content_pending(&notebook).expect("clear pending");
+            db.conn
+                .lock()
+                .execute_batch(
+                    "DELETE FROM meta WHERE key = 'ipynb_backfill_v1';
+                     CREATE TRIGGER block_ipynb_backfill
+                     BEFORE UPDATE ON nodes
+                     WHEN NEW.content_pending = 1
+                     BEGIN
+                       SELECT RAISE(FAIL, 'simulated update failure');
+                     END;",
+                )
+                .expect("install failure trigger");
+        }
+        temp.db.take();
+
+        let db = MetadataDb::open_at(&temp.dir.join("metadata.db")).expect("reopen database");
+        let marker: Option<String> = db
+            .conn
+            .lock()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'ipynb_backfill_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("query marker");
+        assert!(
+            marker.is_none(),
+            "marker must not be recorded when the queue update fails"
+        );
+        let loaded = db.load_all().expect("load nodes");
+        assert!(
+            !loaded
+                .iter()
+                .find(|e| e.path == notebook)
+                .expect("notebook row")
+                .content_pending,
+            "failed update should roll back the pending change"
+        );
+        db.conn
+            .lock()
+            .execute_batch("DROP TRIGGER block_ipynb_backfill;")
+            .expect("remove failure trigger");
+        drop(db);
+
+        let reopened =
+            MetadataDb::open_at(&temp.dir.join("metadata.db")).expect("reopen after fix");
+        let loaded = reopened.load_all().expect("load nodes");
+        assert!(
+            loaded
+                .iter()
+                .find(|e| e.path == notebook)
+                .expect("notebook row")
+                .content_pending,
+            "next open should retry and queue the notebook"
+        );
+        temp.db = Some(reopened);
     }
 
     #[test]

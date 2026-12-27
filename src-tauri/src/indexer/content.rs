@@ -1651,6 +1651,7 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "py",
         "go",
         "json",
+        "ipynb",
         "toml",
         "yaml",
         "yml",
@@ -2516,6 +2517,11 @@ mod tests {
         assert!(is_plain_text_extension(Some("txt")));
         assert!(is_plain_text_extension(Some("RS")));
         assert!(is_plain_text_extension(Some("json")));
+        assert!(is_indexable_extension(Some("ipynb")));
+        assert!(
+            !is_plain_text_extension(Some("ipynb")),
+            "notebooks use their extractor for snippets, not raw JSON"
+        );
         for excluded in [
             "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "epub", "odt", "ods", "odp", "rtf",
             "png", "jpg", "jpeg", "gif", "webp", "tiff", "heic",

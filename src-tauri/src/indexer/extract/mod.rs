@@ -2,6 +2,7 @@ pub mod delimited;
 pub mod email;
 pub mod external;
 pub mod image;
+pub mod ipynb;
 pub mod markdown;
 pub mod office;
 pub mod parquet;
@@ -246,6 +247,8 @@ pub enum DocumentFormat {
     Delimited,
     /// Apache Parquet: schema plus the first rows, never the whole file.
     Parquet,
+    /// Jupyter notebook JSON: cell sources and plain-text outputs.
+    Ipynb,
     PlainText,
     Image,
     Unknown,
@@ -324,6 +327,7 @@ pub fn sniff_format(path: &Path) -> DocumentFormat {
         }
         "csv" | "tsv" => DocumentFormat::Delimited,
         "parquet" => DocumentFormat::Parquet,
+        "ipynb" => DocumentFormat::Ipynb,
         "txt" | "md" | "markdown" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "json"
         | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "c" | "cpp" | "h" | "java"
         | "sh" | "log" | "sql" => DocumentFormat::PlainText,
@@ -799,6 +803,7 @@ fn extract_document_inner(
             | DocumentFormat::Eml
             | DocumentFormat::Msg
             | DocumentFormat::Parquet
+            | DocumentFormat::Ipynb
     )
     .then(|| crate::util::budget::parse_budget().acquire(file_size.min(PARSE_RESERVE_CAP)));
 
@@ -940,6 +945,20 @@ fn extract_document_inner(
                 is_encrypted: false,
                 is_scanned: false,
                 format_name: "Delimited text".to_string(),
+            })
+        }
+        DocumentFormat::Ipynb => {
+            let (text, io_retry) = ipynb::extract_ipynb_checked(path, capped_bytes);
+            if io_retry {
+                retry.store(true, Ordering::SeqCst);
+            }
+            let text = text?;
+            Some(DocumentExtract {
+                text,
+                page_count: None,
+                is_encrypted: false,
+                is_scanned: false,
+                format_name: "Jupyter Notebook".to_string(),
             })
         }
         DocumentFormat::PlainText | DocumentFormat::Unknown => {

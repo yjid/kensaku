@@ -5,6 +5,11 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Search inside Jupyter notebooks (.ipynb).** Markdown and code cell sources
+  and plain-text outputs are indexed, while embedded image data is skipped
+  (#299).
+
 ## [1.0.21] — 2026-12-27
 
 ### Added
