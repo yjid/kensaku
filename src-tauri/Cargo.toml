@@ -42,7 +42,7 @@ regex = "1"
 sha2 = "0.11"
 rayon = "1.10"
 lopdf = "0.48.0"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 zip = "9.1.0"
 ureq = { version = "2", features = ["tls", "json", "native-certs"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
