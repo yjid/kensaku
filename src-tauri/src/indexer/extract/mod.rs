@@ -253,6 +253,15 @@ pub enum DocumentFormat {
 
 /// Sniffs the format using magic bytes first, falling back to file extension.
 pub fn sniff_format(path: &Path) -> DocumentFormat {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if matches!(ext.as_str(), "srt" | "vtt") {
+        return DocumentFormat::PlainText;
+    }
+
     let mut header = [0u8; 16];
     if let Ok(mut f) = File::open(path)
         && let Ok(n) = f.read(&mut header)
@@ -324,9 +333,9 @@ pub fn sniff_format(path: &Path) -> DocumentFormat {
         }
         "csv" | "tsv" => DocumentFormat::Delimited,
         "parquet" => DocumentFormat::Parquet,
-        "txt" | "md" | "markdown" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "json"
-        | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "c" | "cpp" | "h" | "java"
-        | "sh" | "log" | "sql" => DocumentFormat::PlainText,
+        "txt" | "md" | "markdown" | "srt" | "vtt" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py"
+        | "go" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "c"
+        | "cpp" | "h" | "java" | "sh" | "log" | "sql" => DocumentFormat::PlainText,
 
         _ => DocumentFormat::Unknown,
     }
@@ -1025,6 +1034,16 @@ mod tests {
     use std::time::Instant;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn subtitle_extensions_sniff_as_plain_text_even_with_riff_prefix() {
+        for ext in ["srt", "vtt"] {
+            let file = TempFile::new(ext, b"RIFF mentioned in a caption\n");
+            assert_eq!(sniff_format(&file.path), DocumentFormat::PlainText);
+            let empty = TempFile::empty(ext);
+            assert_eq!(sniff_format(&empty.path), DocumentFormat::PlainText);
+        }
+    }
 
     /// A temp file that removes itself on drop.
     struct TempFile {

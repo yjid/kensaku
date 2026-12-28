@@ -1501,6 +1501,8 @@ pub fn is_plain_text_extension(ext_opt: Option<&str>) -> bool {
         "markdown",
         "rst",
         "tex",
+        "srt",
+        "vtt",
         "log",
         "diff",
         "patch",
@@ -1621,7 +1623,8 @@ pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
         file.take(SNIPPET_READ_LIMIT)
             .read_to_end(&mut buffer)
             .ok()?;
-        let text = String::from_utf8_lossy(&buffer);
+        let text = crate::indexer::extract::text::decode_utf16_bom(&buffer)
+            .unwrap_or_else(|| String::from_utf8_lossy(&buffer).into_owned());
         return ContentIndex::extract_snippet_from_text(&text, query);
     }
 
@@ -1693,6 +1696,8 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "diff",
         "patch",
         "tex",
+        "srt",
+        "vtt",
         "graphql",
         "proto",
         // Documents & Office (PR 5)
@@ -2526,6 +2531,57 @@ mod tests {
             );
         }
         assert!(!is_plain_text_extension(None));
+    }
+
+    #[test]
+    fn subtitle_extensions_srt_vtt_are_indexed_with_snippets() {
+        for ext in ["srt", "vtt", "SRT", "VTT"] {
+            assert!(
+                is_plain_text_extension(Some(ext)),
+                "{ext} should be treated as plain text"
+            );
+            assert!(
+                is_indexable_extension(Some(ext)),
+                "{ext} should be indexable"
+            );
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("kensaku-subs-{}-{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).unwrap();
+
+        let srt = dir.join("talk.srt");
+        fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:04,000\nLocal indexing keeps searches fast.\n",
+        )
+        .unwrap();
+        let vtt = dir.join("demo.vtt");
+        fs::write(
+            &vtt,
+            "WEBVTT\n\n00:00:02.000 --> 00:00:05.000\nSubtitle cues remain searchable.\n",
+        )
+        .unwrap();
+
+        let srt_ok = snippet_for_path(&srt, "indexing").is_some_and(|s| s.contains("indexing"));
+        let vtt_ok = snippet_for_path(&vtt, "cues").is_some_and(|s| s.contains("cues"));
+
+        let vtt_utf16 = dir.join("bom.vtt");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nUTF16 cue keyword".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&vtt_utf16, bytes).unwrap();
+        let bom_ok = snippet_for_path(&vtt_utf16, "keyword").is_some_and(|s| s.contains("keyword"));
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(srt_ok);
+        assert!(vtt_ok);
+        assert!(bom_ok);
     }
 
     #[test]

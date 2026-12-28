@@ -5,6 +5,11 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Subtitle files (`.srt`, `.vtt`) are searchable.** Cue text is indexed and
+  shown in snippets with timestamps preserved, including UTF-16 BOM files and
+  captions starting with `RIFF`.
+
 ## [1.0.21] — 2026-12-27
 
 ### Added
