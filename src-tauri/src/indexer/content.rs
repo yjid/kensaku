@@ -1500,6 +1500,8 @@ pub fn is_plain_text_extension(ext_opt: Option<&str>) -> bool {
         "md",
         "markdown",
         "rst",
+        "org",
+        "adoc",
         "tex",
         "log",
         "diff",
@@ -1621,7 +1623,8 @@ pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
         file.take(SNIPPET_READ_LIMIT)
             .read_to_end(&mut buffer)
             .ok()?;
-        let text = String::from_utf8_lossy(&buffer);
+        let text = crate::indexer::extract::text::decode_utf16_bom(&buffer)
+            .unwrap_or_else(|| String::from_utf8_lossy(&buffer).into_owned());
         return ContentIndex::extract_snippet_from_text(&text, query);
     }
 
@@ -1692,6 +1695,9 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "dockerfile",
         "diff",
         "patch",
+        "rst",
+        "org",
+        "adoc",
         "tex",
         "graphql",
         "proto",
@@ -2526,6 +2532,57 @@ mod tests {
             );
         }
         assert!(!is_plain_text_extension(None));
+    }
+
+    #[test]
+    fn markup_extensions_rst_org_adoc_are_indexed_with_snippets() {
+        for ext in ["rst", "org", "adoc", "RST", "ORG", "ADOC"] {
+            assert!(
+                is_plain_text_extension(Some(ext)),
+                "{ext} should be treated as plain text"
+            );
+            assert!(
+                is_indexable_extension(Some(ext)),
+                "{ext} should be indexable"
+            );
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("kensaku-markup-{}-{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).unwrap();
+
+        let rst = dir.join("notes.rst");
+        fs::write(
+            &rst,
+            "Overview\n========\n\nLocal indexing keeps notes fast.\n",
+        )
+        .unwrap();
+        let org = dir.join("tasks.org");
+        fs::write(&org, "* TODO Verify search\nOrg agenda notes here.\n").unwrap();
+        let adoc = dir.join("guide.adoc");
+        fs::write(&adoc, "= Guide\n\nAsciiDoc paragraphs are searchable.\n").unwrap();
+
+        let rst_ok = snippet_for_path(&rst, "indexing").is_some_and(|s| s.contains("indexing"));
+        let org_ok = snippet_for_path(&org, "agenda").is_some_and(|s| s.contains("agenda"));
+        let adoc_ok = snippet_for_path(&adoc, "AsciiDoc").is_some_and(|s| s.contains("AsciiDoc"));
+
+        let org_utf16 = dir.join("bom.org");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "* UTF16 org keyword".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&org_utf16, bytes).unwrap();
+        let bom_ok = snippet_for_path(&org_utf16, "keyword").is_some_and(|s| s.contains("keyword"));
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(rst_ok);
+        assert!(org_ok);
+        assert!(adoc_ok);
+        assert!(bom_ok);
     }
 
     #[test]

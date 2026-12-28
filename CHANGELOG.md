@@ -5,6 +5,12 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **reStructuredText, Org, and AsciiDoc files are searchable.** `.rst`, `.org`,
+  and `.adoc` files are now indexed and recognized as plain text, so their
+  contents appear in search results with snippets (including UTF-16 BOM files
+  and notes starting with `RIFF`).
+
 ## [1.0.21] — 2026-12-27
 
 ### Added
