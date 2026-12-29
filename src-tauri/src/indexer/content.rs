@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tantivy::collector::{DocSetCollector, TopDocs};
+use tantivy::fieldnorm::FieldNormReader;
+use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{
-    AllQuery, BooleanQuery, EnableScoring, Explanation, Occur, Query, QueryClone, QueryParser,
-    RangeQuery, RegexQuery, Scorer, TermQuery, Weight,
+    AllQuery, Bm25Weight, BooleanQuery, EmptyQuery, EmptyScorer, EnableScoring, Explanation, Occur,
+    PhraseQuery, Query, QueryClone, QueryParser, RangeQuery, RegexQuery, Scorer, TermQuery, Weight,
 };
 use tantivy::schema::*;
 use tantivy::tokenizer::NgramTokenizer;
@@ -120,6 +122,479 @@ impl DocSet for SafeExclusionScorer {
 impl Scorer for SafeExclusionScorer {
     fn score(&mut self) -> Score {
         self.inner.score()
+    }
+}
+
+/// Exact span-proximity query over a single position-indexed field.
+///
+/// Each operand is a non-empty sequence of `(term, rel_pos)` pairs that must
+/// appear at exact relative positions `[start + rel_pos]` (preserving gaps left
+/// by token filters such as `RemoveLongFilter`). Consecutive operands
+/// `operands[i]` and `operands[i + 1]` must match at distinct spans separated
+/// by at most `distances[i]` intervening tokens, regardless of which operand
+/// appears first in the document.
+#[derive(Clone, Debug)]
+struct ProximityQuery {
+    field: Field,
+    /// Deduplicated terms across all operands in first-seen order.
+    unique_terms: Vec<Term>,
+    /// Each operand as `(unique_term_idx, rel_pos)` pairs (each non-empty,
+    /// with `operand[0].1 == 0`).
+    operands: Vec<Vec<(usize, u32)>>,
+    /// Max intervening tokens between `operands[i]` and `operands[i + 1]`.
+    distances: Vec<u32>,
+}
+
+impl ProximityQuery {
+    fn new(field: Field, operand_tokens: &[Vec<(String, u32)>], distances: Vec<u32>) -> Self {
+        debug_assert!(operand_tokens.len() >= 2);
+        debug_assert_eq!(distances.len() + 1, operand_tokens.len());
+
+        let mut term_indices: HashMap<&str, usize> = HashMap::new();
+        let mut unique_terms: Vec<Term> = Vec::new();
+        let mut operands: Vec<Vec<(usize, u32)>> = Vec::with_capacity(operand_tokens.len());
+
+        for tokens in operand_tokens {
+            debug_assert!(!tokens.is_empty());
+            let mut op = Vec::with_capacity(tokens.len());
+            for (token, rel_pos) in tokens {
+                let idx = match term_indices.get(token.as_str()).copied() {
+                    Some(existing) => existing,
+                    None => {
+                        let next = unique_terms.len();
+                        unique_terms.push(Term::from_field_text(field, token));
+                        term_indices.insert(token.as_str(), next);
+                        next
+                    }
+                };
+                op.push((idx, *rel_pos));
+            }
+            operands.push(op);
+        }
+
+        Self {
+            field,
+            unique_terms,
+            operands,
+            distances,
+        }
+    }
+}
+
+impl Query for ProximityQuery {
+    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let schema = enable_scoring.schema();
+        let field_entry = schema.get_field_entry(self.field);
+        let has_positions = field_entry
+            .field_type()
+            .get_index_record_option()
+            .map(IndexRecordOption::has_positions)
+            .unwrap_or(false);
+        if !has_positions {
+            let field_name = field_entry.name();
+            return Err(tantivy::TantivyError::SchemaError(format!(
+                "Applied proximity query on field {field_name:?}, which does not have positions indexed"
+            )));
+        }
+
+        let bm25_weight = match enable_scoring {
+            EnableScoring::Enabled {
+                statistics_provider,
+                ..
+            } => {
+                let mut scoring_terms: Vec<Term> = self
+                    .operands
+                    .iter()
+                    .flatten()
+                    .map(|&(idx, _)| self.unique_terms[idx].clone())
+                    .collect();
+                scoring_terms.sort();
+                Some(Bm25Weight::for_terms(statistics_provider, &scoring_terms)?)
+            }
+            EnableScoring::Disabled { .. } => None,
+        };
+
+        Ok(Box::new(ProximityWeight {
+            field: self.field,
+            unique_terms: self.unique_terms.clone(),
+            operands: self.operands.clone(),
+            distances: self.distances.clone(),
+            bm25_weight,
+        }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        for term in &self.unique_terms {
+            visitor(term, true);
+        }
+    }
+}
+
+struct ProximityWeight {
+    field: Field,
+    unique_terms: Vec<Term>,
+    operands: Vec<Vec<(usize, u32)>>,
+    distances: Vec<u32>,
+    bm25_weight: Option<Bm25Weight>,
+}
+
+impl ProximityWeight {
+    fn fieldnorm_reader(&self, reader: &SegmentReader) -> tantivy::Result<FieldNormReader> {
+        if self.bm25_weight.is_some()
+            && let Some(fieldnorm_reader) = reader.fieldnorms_readers().get_field(self.field)?
+        {
+            return Ok(fieldnorm_reader);
+        }
+        Ok(FieldNormReader::constant(reader.max_doc(), 1))
+    }
+
+    fn build_scorer(
+        &self,
+        reader: &SegmentReader,
+        boost: Score,
+    ) -> tantivy::Result<Option<ProximityScorer>> {
+        let inverted_index = reader.inverted_index(self.field)?;
+        let mut postings = Vec::with_capacity(self.unique_terms.len());
+        for term in &self.unique_terms {
+            let Some(segment_postings) =
+                inverted_index.read_postings(term, IndexRecordOption::WithFreqsAndPositions)?
+            else {
+                return Ok(None);
+            };
+            postings.push(segment_postings);
+        }
+
+        let mut driver_order: Vec<usize> = (0..postings.len()).collect();
+        driver_order.sort_by_key(|&idx| postings[idx].cost());
+
+        let bm25_weight = self
+            .bm25_weight
+            .as_ref()
+            .map(|weight| weight.boost_by(boost));
+        let fieldnorm_reader = self.fieldnorm_reader(reader)?;
+        let num_terms = postings.len();
+        let max_operand_len = self.operands.iter().map(Vec::len).max().unwrap_or(1);
+
+        let start_candidate = postings.iter().map(DocSet::doc).max().unwrap_or(TERMINATED);
+
+        let mut scorer = ProximityScorer {
+            postings,
+            driver_order,
+            operands: self.operands.clone(),
+            distances: self.distances.clone(),
+            pos_bufs: vec![Vec::new(); num_terms],
+            cur_spans: Vec::new(),
+            next_spans: Vec::new(),
+            scratch_spans: Vec::new(),
+            cursors_buf: vec![0; max_operand_len.saturating_sub(1)],
+            fieldnorm_reader,
+            bm25_weight,
+            current_doc: 0,
+            match_count: 0,
+        };
+        scorer.find_next_match(start_candidate);
+        Ok(Some(scorer))
+    }
+}
+
+impl Weight for ProximityWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        if let Some(scorer) = self.build_scorer(reader, boost)? {
+            Ok(Box::new(scorer))
+        } else {
+            Ok(Box::new(EmptyScorer))
+        }
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        let Some(mut scorer) = self.build_scorer(reader, 1.0)? else {
+            return Err(tantivy::TantivyError::InvalidArgument(format!(
+                "Document #{doc} does not match"
+            )));
+        };
+        if scorer.seek(doc) != doc {
+            return Err(tantivy::TantivyError::InvalidArgument(format!(
+                "Document #{doc} does not match"
+            )));
+        }
+        let fieldnorm_id = scorer.fieldnorm_reader.fieldnorm_id(doc);
+        let mut explanation = Explanation::new("Proximity Scorer", scorer.score());
+        if let Some(bm25) = scorer.bm25_weight.as_ref() {
+            explanation.add_detail(bm25.explain(fieldnorm_id, scorer.match_count));
+        }
+        Ok(explanation)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpanCount {
+    span: (u32, u32),
+    count: u32,
+}
+
+struct ProximityScorer {
+    postings: Vec<SegmentPostings>,
+    driver_order: Vec<usize>,
+    operands: Vec<Vec<(usize, u32)>>,
+    distances: Vec<u32>,
+    pos_bufs: Vec<Vec<u32>>,
+    cur_spans: Vec<SpanCount>,
+    next_spans: Vec<(u32, u32)>,
+    scratch_spans: Vec<SpanCount>,
+    cursors_buf: Vec<usize>,
+    fieldnorm_reader: FieldNormReader,
+    bm25_weight: Option<Bm25Weight>,
+    current_doc: DocId,
+    match_count: u32,
+}
+
+impl ProximityScorer {
+    fn find_next_match(&mut self, mut candidate: DocId) -> DocId {
+        loop {
+            let doc = seek_postings_intersection(&mut self.postings, &self.driver_order, candidate);
+            if doc == TERMINATED {
+                self.current_doc = TERMINATED;
+                self.match_count = 0;
+                return TERMINATED;
+            }
+            let count = self.eval_current_doc();
+            if count > 0 {
+                self.current_doc = doc;
+                self.match_count = count;
+                return doc;
+            }
+            candidate = doc.saturating_add(1);
+        }
+    }
+
+    fn eval_current_doc(&mut self) -> u32 {
+        for (posting, buf) in self.postings.iter_mut().zip(self.pos_bufs.iter_mut()) {
+            posting.positions(buf);
+        }
+        collect_operand_spans(
+            &self.operands[0],
+            &self.pos_bufs,
+            &mut self.cursors_buf,
+            &mut self.next_spans,
+        );
+        if self.next_spans.is_empty() {
+            return 0;
+        }
+        self.cur_spans.clear();
+        self.cur_spans.extend(
+            self.next_spans
+                .iter()
+                .map(|&span| SpanCount { span, count: 1 }),
+        );
+        for (step, &max_gap) in self.distances.iter().enumerate() {
+            collect_operand_spans(
+                &self.operands[step + 1],
+                &self.pos_bufs,
+                &mut self.cursors_buf,
+                &mut self.next_spans,
+            );
+            if self.next_spans.is_empty() {
+                return 0;
+            }
+            count_reachable_spans(
+                &self.cur_spans,
+                &self.next_spans,
+                max_gap,
+                &mut self.scratch_spans,
+            );
+            if self.scratch_spans.is_empty() {
+                return 0;
+            }
+            std::mem::swap(&mut self.cur_spans, &mut self.scratch_spans);
+        }
+        self.cur_spans
+            .iter()
+            .fold(0u32, |acc, item| acc.saturating_add(item.count))
+    }
+}
+
+impl DocSet for ProximityScorer {
+    fn advance(&mut self) -> DocId {
+        if self.current_doc == TERMINATED {
+            return TERMINATED;
+        }
+        self.find_next_match(self.current_doc.saturating_add(1))
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        if self.current_doc == TERMINATED || self.current_doc >= target {
+            return self.current_doc;
+        }
+        self.find_next_match(target)
+    }
+
+    fn doc(&self) -> DocId {
+        self.current_doc
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.driver_order
+            .first()
+            .map(|&idx| self.postings[idx].size_hint())
+            .unwrap_or(0)
+    }
+}
+
+impl Scorer for ProximityScorer {
+    fn score(&mut self) -> Score {
+        if let Some(bm25) = self.bm25_weight.as_ref() {
+            let fieldnorm_id = self.fieldnorm_reader.fieldnorm_id(self.current_doc);
+            bm25.score(fieldnorm_id, self.match_count)
+        } else {
+            1.0
+        }
+    }
+}
+
+fn seek_postings_intersection(
+    postings: &mut [SegmentPostings],
+    driver_order: &[usize],
+    mut candidate: DocId,
+) -> DocId {
+    'outer: loop {
+        if candidate >= TERMINATED {
+            return TERMINATED;
+        }
+        for &idx in driver_order {
+            let posting = &mut postings[idx];
+            let doc = posting.doc();
+            let next = if doc < candidate {
+                posting.seek(candidate)
+            } else {
+                doc
+            };
+            if next >= TERMINATED {
+                return TERMINATED;
+            }
+            if next > candidate {
+                candidate = next;
+                continue 'outer;
+            }
+        }
+        return candidate;
+    }
+}
+
+/// Finds all exact token spans `[start, start + last_rel_pos]` for one operand
+/// in the current document, honoring relative token offsets preserved from the
+/// field analyzer.
+fn collect_operand_spans(
+    operand: &[(usize, u32)],
+    pos_bufs: &[Vec<u32>],
+    cursors: &mut [usize],
+    out: &mut Vec<(u32, u32)>,
+) {
+    out.clear();
+    if operand.len() == 1 {
+        for &pos in &pos_bufs[operand[0].0] {
+            out.push((pos, pos));
+        }
+        return;
+    }
+    let first = &pos_bufs[operand[0].0];
+    let needed = operand.len() - 1;
+    for cursor in cursors.iter_mut().take(needed) {
+        *cursor = 0;
+    }
+    let last_rel_pos = operand.last().expect("non-empty operand").1;
+    'outer: for &start in first {
+        for (idx, &(term_idx, rel_pos)) in operand[1..].iter().enumerate() {
+            let Some(target) = start.checked_add(rel_pos) else {
+                break 'outer;
+            };
+            let positions = &pos_bufs[term_idx];
+            let cursor = &mut cursors[idx];
+            while *cursor < positions.len() && positions[*cursor] < target {
+                *cursor += 1;
+            }
+            if *cursor >= positions.len() {
+                break 'outer;
+            }
+            if positions[*cursor] != target {
+                continue 'outer;
+            }
+        }
+        out.push((start, start + last_rel_pos));
+    }
+}
+
+/// True when two distinct spans `a` and `b` have at most `max_gap` intervening
+/// tokens between them (in either order). Identical spans never match so
+/// `alpha near[n] alpha` requires two separate occurrences.
+#[cfg(test)]
+fn spans_within_gap(a: (u32, u32), b: (u32, u32), max_gap: u32) -> bool {
+    if a == b {
+        return false;
+    }
+    let gap = if a.1 < b.0 {
+        b.0 - a.1 - 1
+    } else if b.1 < a.0 {
+        a.0 - b.1 - 1
+    } else {
+        0
+    };
+    gap <= max_gap
+}
+
+/// Computes, for each span `b` in `next`, the saturated count of matching chains
+/// ending at `b` by summing `prev[i].count` over all `prev[i]` within `max_gap`
+/// intervening tokens of `b` (excluding exact self-spans `prev[i].span == b`).
+///
+/// Both inputs must be sorted by start position and fixed-width within each
+/// slice. Because `gap(a, b) <= max_gap` is equivalent to
+/// `a.1 + (max_gap + 1) >= b.0 && a.0 <= b.1 + (max_gap + 1)`, the matching
+/// indices form a monotone sliding window `[lo, hi)` in `prev`, running in
+/// `O(|prev| + |next|)` time. Accumulating the window sum in `u128` keeps
+/// window eviction and self-span subtraction exact even when individual counts
+/// saturate at `u32::MAX`.
+fn count_reachable_spans(
+    prev: &[SpanCount],
+    next: &[(u32, u32)],
+    max_gap: u32,
+    out: &mut Vec<SpanCount>,
+) {
+    out.clear();
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    let mut eq = 0usize;
+    let mut window_sum: u128 = 0;
+    let gap_plus_one = u64::from(max_gap) + 1;
+
+    for &b in next {
+        let b_start = u64::from(b.0);
+        let b_end = u64::from(b.1);
+        while hi < prev.len() && u64::from(prev[hi].span.0) <= b_end + gap_plus_one {
+            window_sum += u128::from(prev[hi].count);
+            hi += 1;
+        }
+        while lo < hi && u64::from(prev[lo].span.1) + gap_plus_one < b_start {
+            window_sum -= u128::from(prev[lo].count);
+            lo += 1;
+        }
+        if lo == hi {
+            continue;
+        }
+        eq = eq.max(lo);
+        while eq < hi && prev[eq].span < b {
+            eq += 1;
+        }
+        let mut reachable = window_sum;
+        let mut k = eq;
+        while k < hi && prev[k].span == b {
+            reachable -= u128::from(prev[k].count);
+            k += 1;
+        }
+        if reachable > 0 {
+            out.push(SpanCount {
+                span: b,
+                count: reachable.min(u128::from(u32::MAX)) as u32,
+            });
+        }
     }
 }
 
@@ -286,97 +761,121 @@ fn parse_near_distance(tok: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Rewrites `a near[n] b` (and chains) into a Tantivy phrase query with slop:
-/// `"a b"~n`. Other tokens are sanitized as usual.
-///
-/// A `near[d]` operator is never emitted as a term: when it cannot bind a term
-/// on both sides (leading, trailing typo, doubled `a near[2] near[3] b`, where
-/// the last distance wins to match the parser) it is dropped, mirroring the
-/// query parser which never pushes it into the term list.
-/// Splits a proximity expression into operands, keeping a double-quoted
+/// Parsed unit from a raw `near[n]` group string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NearUnit {
+    text: String,
+    quoted: bool,
+}
+
+/// Structured segment produced when splitting a raw string containing `near[n]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NearSegment {
+    Plain(String),
+    Phrase(String),
+    Proximity {
+        operands: Vec<String>,
+        distances: Vec<u32>,
+    },
+}
+
+/// Splits a raw proximity expression into operands, keeping a double-quoted
 /// phrase as one unit even though it contains whitespace.
-///
-/// `rewrite_near_in_group` receives expressions built from already-parsed
-/// terms, and a quoted phrase or hyphenated identifier is wrapped in quotes by
-/// the search layer so its parts stay bound together: `"alpha beta" near[3]
-/// gamma` must become `"alpha beta gamma"~3`, not `alpha "beta gamma"~3`.
-fn near_units(input: &str) -> Vec<String> {
+fn near_units(input: &str) -> Vec<NearUnit> {
     let tokens: Vec<&str> = input.split_whitespace().collect();
     let mut units = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         let token = tokens[i];
-        if token.starts_with('"') && !token.ends_with('"') {
+        if let Some(inner) = token.strip_prefix('"') {
+            if let Some(stripped) = inner.strip_suffix('"') {
+                units.push(NearUnit {
+                    text: stripped.to_string(),
+                    quoted: true,
+                });
+                i += 1;
+                continue;
+            }
             let mut end = i + 1;
             while end < tokens.len() && !tokens[end].ends_with('"') {
                 end += 1;
             }
             if end < tokens.len() {
-                units.push(tokens[i..=end].join(" "));
+                let joined = tokens[i..=end].join(" ");
+                let stripped = joined
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(&joined);
+                units.push(NearUnit {
+                    text: stripped.to_string(),
+                    quoted: true,
+                });
                 i = end + 1;
                 continue;
             }
         }
-        units.push(token.to_string());
+        units.push(NearUnit {
+            text: token.to_string(),
+            quoted: false,
+        });
         i += 1;
     }
     units
 }
 
-pub fn rewrite_near_in_group(input: &str) -> String {
-    let tokens = near_units(input);
-    let mut out: Vec<String> = Vec::new();
+/// Parses a raw string that may contain `near[n]` operators into plain/phrase
+/// segments and exact-operand proximity chains.
+///
+/// A `near[d]` operator is never emitted as a term: when it cannot bind an
+/// operand on both sides (leading, trailing typo, doubled `a near[2] near[3] b`,
+/// where the last distance wins to match the query parser) it is dropped.
+fn parse_near_segments(input: &str) -> Vec<NearSegment> {
+    let units = near_units(input);
+    let mut out = Vec::new();
     let mut i = 0;
-    while i < tokens.len() {
-        if parse_near_distance(&tokens[i]).is_some() {
+    while i < units.len() {
+        if !units[i].quoted && parse_near_distance(&units[i].text).is_some() {
             i += 1;
             continue;
         }
-        // Accumulate `<term> (near[d] <term>)*` into one phrase. Sanitized
-        // tokens are trimmed: characters like `+` or `*` sanitize down to
-        // spaces inside a single word.
-        let mut terms: Vec<String> = Vec::new();
-        {
-            let cleaned = sanitize_query_text(&tokens[i]).trim().to_string();
-            if !cleaned.is_empty() {
-                terms.push(cleaned);
-            }
-        }
-        let mut slop: u32 = 0;
-        let mut bound = false;
+        let first_quoted = units[i].quoted;
+        let mut operands: Vec<String> = vec![units[i].text.clone()];
+        let mut distances: Vec<u32> = Vec::new();
         let mut j = i + 1;
         loop {
-            // Scan a run of operators; only the last distance in a run binds.
             let mut last_op: Option<u32> = None;
-            while j < tokens.len()
-                && let Some(d) = parse_near_distance(&tokens[j])
+            while j < units.len()
+                && !units[j].quoted
+                && let Some(d) = parse_near_distance(&units[j].text)
             {
-                last_op = Some(d);
+                last_op = Some(d.min(NEAR_MAX_DISTANCE));
                 j += 1;
             }
             let Some(d) = last_op else {
                 break;
             };
-            if j >= tokens.len() {
-                break; // unbound trailing operator
+            if j >= units.len() {
+                break;
             }
-            let cleaned = sanitize_query_text(&tokens[j]).trim().to_string();
-            if !cleaned.is_empty() {
-                slop += d;
-                bound = true;
-                terms.push(cleaned);
-            }
+            operands.push(units[j].text.clone());
+            distances.push(d);
             j += 1;
         }
         i = j;
-        if bound && terms.len() >= 2 {
-            let slop = slop.min(NEAR_MAX_DISTANCE);
-            out.push(format!("\"{}\"~{}", terms.join(" "), slop));
-        } else {
-            out.extend(terms);
+        if operands.len() >= 2 {
+            out.push(NearSegment::Proximity {
+                operands,
+                distances,
+            });
+        } else if let Some(text) = operands.pop() {
+            if first_quoted {
+                out.push(NearSegment::Phrase(text));
+            } else {
+                out.push(NearSegment::Plain(text));
+            }
         }
     }
-    out.join(" ")
+    out
 }
 
 pub struct SnippetCache {
@@ -469,13 +968,82 @@ pub enum FieldKind {
     Content,
 }
 
+/// Query shape for one required clause in a content search.
+#[derive(Debug, Clone)]
+pub enum ContentGroupKind<'a> {
+    /// Free-text terms (may include inline `near[n]` operators).
+    Plain(&'a str),
+    /// Require the analyzed tokens to appear adjacently and in order.
+    Phrase(&'a str),
+    /// Exact span-proximity chain: each operand must match as an exact
+    /// contiguous token sequence, and consecutive operands must appear within
+    /// `distances[i]` intervening tokens of each other in the same field.
+    Proximity {
+        operands: Vec<&'a str>,
+        distances: Vec<u32>,
+    },
+    /// Unsatisfiable clause (e.g. a `near[n]` pair spanning disjoint fields).
+    Empty,
+}
+
 /// One required clause in a content search.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ContentGroup<'a> {
     pub kind: FieldKind,
-    pub text: &'a str,
-    /// Require the analyzed tokens to appear adjacently and in order.
-    pub phrase: bool,
+    pub query: ContentGroupKind<'a>,
+}
+
+impl<'a> ContentGroup<'a> {
+    pub fn plain(kind: FieldKind, text: &'a str) -> Self {
+        Self {
+            kind,
+            query: ContentGroupKind::Plain(text),
+        }
+    }
+
+    pub fn phrase(kind: FieldKind, text: &'a str) -> Self {
+        Self {
+            kind,
+            query: ContentGroupKind::Phrase(text),
+        }
+    }
+
+    pub fn proximity(kind: FieldKind, operands: Vec<&'a str>, distances: Vec<u32>) -> Self {
+        Self {
+            kind,
+            query: ContentGroupKind::Proximity {
+                operands,
+                distances,
+            },
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            kind: FieldKind::Any,
+            query: ContentGroupKind::Empty,
+        }
+    }
+
+    /// Appends the plain text operands carried by this group (without quotes
+    /// or `near[n]` operator tokens) for snippet extraction and scoring bonuses.
+    pub fn push_terms(&self, out: &mut Vec<&'a str>) {
+        match &self.query {
+            ContentGroupKind::Plain(text) | ContentGroupKind::Phrase(text) => {
+                if !text.is_empty() {
+                    out.push(text);
+                }
+            }
+            ContentGroupKind::Proximity { operands, .. } => {
+                for &op in operands {
+                    if !op.is_empty() {
+                        out.push(op);
+                    }
+                }
+            }
+            ContentGroupKind::Empty => {}
+        }
+    }
 }
 
 /// Filters pushed into the Tantivy query before top-k collection.
@@ -999,11 +1567,7 @@ impl ContentIndex {
     ) -> ContentSearchOutcome {
         let groups: Vec<ContentGroup<'_>> = groups
             .iter()
-            .map(|&(kind, text)| ContentGroup {
-                kind,
-                text,
-                phrase: false,
-            })
+            .map(|&(kind, text)| ContentGroup::plain(kind, text))
             .collect();
         self.search_groups_filtered_query(&groups, regex_patterns, limit, path_prefix, filters)
     }
@@ -1076,46 +1640,181 @@ impl ContentIndex {
         ContentSearchOutcome { matches, hints }
     }
 
-    /// Parses field-scoped plain term groups into one conjunction query.
+    /// Parses field-scoped content groups into one conjunction query.
     fn parse_content_groups(&self, groups: &[ContentGroup<'_>]) -> Option<Box<dyn Query>> {
         let mut plain_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for group in groups {
-            let (kind, text) = (group.kind, group.text);
-            let sanitized = if group.phrase {
-                // Quoting the already-sanitized text makes QueryParser emit a
-                // PhraseQuery (or a single-term query) for each target field,
-                // so every token must appear adjacently and in order.
-                let cleaned = sanitize_query_text(text);
-                let cleaned = cleaned.trim();
-                if cleaned.is_empty() {
-                    continue;
+            match &group.query {
+                ContentGroupKind::Empty => {
+                    plain_clauses.push((Occur::Must, Box::new(EmptyQuery)));
                 }
-                format!("\"{cleaned}\"")
-            } else if contains_near(text) {
-                rewrite_near_in_group(text)
-            } else {
-                sanitize_query_text(text)
-            };
-            if sanitized.trim().is_empty() {
-                continue;
-            }
-            let fields = match kind {
-                FieldKind::Any => vec![self.filename_field, self.content_field],
-                FieldKind::Name => vec![self.filename_field],
-                FieldKind::Content => vec![self.content_field],
-            };
-            let mut parser = QueryParser::for_index(&self.index, fields);
-            parser.set_conjunction_by_default();
-            // `sanitize_query_text` removes every parser metacharacter, so this
-            // should always succeed; skip the group if it somehow does not.
-            if let Ok(parsed) = parser.parse_query(&sanitized) {
-                plain_clauses.push((Occur::Must, parsed));
+                ContentGroupKind::Phrase(text) => {
+                    if let Some(clause) = self.parse_single_clause(group.kind, text, true) {
+                        plain_clauses.push((Occur::Must, clause));
+                    }
+                }
+                ContentGroupKind::Proximity {
+                    operands,
+                    distances,
+                } => {
+                    if let Some(clause) =
+                        self.build_proximity_query(group.kind, operands, distances)
+                    {
+                        plain_clauses.push((Occur::Must, clause));
+                    }
+                }
+                ContentGroupKind::Plain(text) => {
+                    if contains_near(text) {
+                        for segment in parse_near_segments(text) {
+                            let clause = match segment {
+                                NearSegment::Plain(seg) => {
+                                    self.parse_single_clause(group.kind, &seg, false)
+                                }
+                                NearSegment::Phrase(seg) => {
+                                    self.parse_single_clause(group.kind, &seg, true)
+                                }
+                                NearSegment::Proximity {
+                                    operands,
+                                    distances,
+                                } => {
+                                    let refs: Vec<&str> =
+                                        operands.iter().map(String::as_str).collect();
+                                    self.build_proximity_query(group.kind, &refs, &distances)
+                                }
+                            };
+                            if let Some(q) = clause {
+                                plain_clauses.push((Occur::Must, q));
+                            }
+                        }
+                    } else if let Some(clause) = self.parse_single_clause(group.kind, text, false) {
+                        plain_clauses.push((Occur::Must, clause));
+                    }
+                }
             }
         }
         if plain_clauses.is_empty() {
             None
         } else {
             Some(Box::new(BooleanQuery::new(plain_clauses)))
+        }
+    }
+
+    fn fields_for_kind(&self, kind: FieldKind) -> Vec<Field> {
+        match kind {
+            FieldKind::Any => vec![self.filename_field, self.content_field],
+            FieldKind::Name => vec![self.filename_field],
+            FieldKind::Content => vec![self.content_field],
+        }
+    }
+
+    fn parse_single_clause(
+        &self,
+        kind: FieldKind,
+        text: &str,
+        phrase: bool,
+    ) -> Option<Box<dyn Query>> {
+        let sanitized = if phrase {
+            // Quoting the already-sanitized text makes QueryParser emit a
+            // PhraseQuery (or a single-term query) for each target field,
+            // so every token must appear adjacently and in order.
+            let cleaned = sanitize_query_text(text);
+            let cleaned = cleaned.trim();
+            if cleaned.is_empty() {
+                return None;
+            }
+            format!("\"{cleaned}\"")
+        } else {
+            sanitize_query_text(text)
+        };
+        if sanitized.trim().is_empty() {
+            return None;
+        }
+        let mut parser = QueryParser::for_index(&self.index, self.fields_for_kind(kind));
+        parser.set_conjunction_by_default();
+        // `sanitize_query_text` removes every parser metacharacter, so this
+        // should always succeed; skip the group if it somehow does not.
+        parser.parse_query(&sanitized).ok()
+    }
+
+    fn build_proximity_query(
+        &self,
+        kind: FieldKind,
+        operands: &[&str],
+        distances: &[u32],
+    ) -> Option<Box<dyn Query>> {
+        let mut field_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for field in self.fields_for_kind(kind) {
+            if let Some(q) = self.build_field_proximity_query(field, operands, distances) {
+                field_clauses.push((Occur::Should, q));
+            }
+        }
+        match field_clauses.len() {
+            0 => None,
+            1 => Some(field_clauses.pop().expect("one clause").1),
+            _ => Some(Box::new(BooleanQuery::new(field_clauses))),
+        }
+    }
+
+    fn build_field_proximity_query(
+        &self,
+        field: Field,
+        operands: &[&str],
+        distances: &[u32],
+    ) -> Option<Box<dyn Query>> {
+        let mut analyzer = self.index.tokenizer_for_field(field).ok()?;
+        let mut non_empty_operands: Vec<Vec<(String, u32)>> = Vec::new();
+        let mut effective_distances: Vec<u32> = Vec::new();
+        let mut pending_distance: Option<u32> = None;
+
+        for (idx, operand) in operands.iter().enumerate() {
+            let mut tokens: Vec<(String, u32)> = Vec::new();
+            let mut first_pos: Option<usize> = None;
+            let mut stream = analyzer.token_stream(operand);
+            while stream.advance() {
+                let token = stream.token();
+                let origin = *first_pos.get_or_insert(token.position);
+                let rel_pos = (token.position - origin) as u32;
+                tokens.push((token.text.clone(), rel_pos));
+            }
+            if !tokens.is_empty() {
+                if !non_empty_operands.is_empty() {
+                    let d = pending_distance.take().unwrap_or(0).min(NEAR_MAX_DISTANCE);
+                    effective_distances.push(d);
+                }
+                non_empty_operands.push(tokens);
+                pending_distance = None;
+            }
+            if idx < distances.len() {
+                let d = distances[idx].min(NEAR_MAX_DISTANCE);
+                pending_distance = Some(match pending_distance {
+                    Some(prev) => prev.saturating_add(d).min(NEAR_MAX_DISTANCE),
+                    None => d,
+                });
+            }
+        }
+
+        match non_empty_operands.len() {
+            0 => None,
+            1 => {
+                let tokens = non_empty_operands.pop().expect("one operand");
+                if tokens.len() == 1 {
+                    Some(Box::new(TermQuery::new(
+                        Term::from_field_text(field, &tokens[0].0),
+                        IndexRecordOption::WithFreqs,
+                    )))
+                } else {
+                    let terms_with_offset = tokens
+                        .into_iter()
+                        .map(|(t, rel_pos)| (rel_pos as usize, Term::from_field_text(field, &t)))
+                        .collect();
+                    Some(Box::new(PhraseQuery::new_with_offset(terms_with_offset)))
+                }
+            }
+            _ => Some(Box::new(ProximityQuery::new(
+                field,
+                &non_empty_operands,
+                effective_distances,
+            ))),
         }
     }
 
@@ -1812,52 +2511,79 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_near_builds_slop_phrases_and_drops_orphans() {
+    fn parse_near_segments_builds_chains_and_drops_orphans() {
         assert_eq!(
-            rewrite_near_in_group("mouse near[5] button"),
-            "\"mouse button\"~5"
+            parse_near_segments("mouse near[5] button"),
+            vec![NearSegment::Proximity {
+                operands: vec!["mouse".to_string(), "button".to_string()],
+                distances: vec![5],
+            }]
         );
-        // Chains sum the operator distances into one phrase.
+        // Chains preserve per-hop distances instead of collapsing into one slop.
         assert_eq!(
-            rewrite_near_in_group("mouse near[3] button near[2] click"),
-            "\"mouse button click\"~5"
+            parse_near_segments("mouse near[3] button near[2] click"),
+            vec![NearSegment::Proximity {
+                operands: vec![
+                    "mouse".to_string(),
+                    "button".to_string(),
+                    "click".to_string()
+                ],
+                distances: vec![3, 2],
+            }]
         );
         // Consecutive operators: only the last distance binds.
         assert_eq!(
-            rewrite_near_in_group("mouse near[5] near[2] button"),
-            "\"mouse button\"~2"
+            parse_near_segments("mouse near[5] near[2] button"),
+            vec![NearSegment::Proximity {
+                operands: vec!["mouse".to_string(), "button".to_string()],
+                distances: vec![2],
+            }]
         );
         // Dangling/leading operators are dropped, never emitted as terms.
-        assert_eq!(rewrite_near_in_group("mouse near[5]"), "mouse");
-        assert_eq!(rewrite_near_in_group("near[5] mouse"), "mouse");
-        // Chain slop is clamped to the documented maximum.
         assert_eq!(
-            rewrite_near_in_group("a near[60] b near[60] c"),
-            "\"a b c\"~100"
+            parse_near_segments("mouse near[5]"),
+            vec![NearSegment::Plain("mouse".to_string())]
         );
-        // Plain tokens still pass through sanitization.
-        assert_eq!(rewrite_near_in_group("a near[1] c++"), "\"a c\"~1");
+        assert_eq!(
+            parse_near_segments("near[5] mouse"),
+            vec![NearSegment::Plain("mouse".to_string())]
+        );
+        // Per-hop distance is clamped to the documented maximum.
+        assert_eq!(
+            parse_near_segments("a near[500] b"),
+            vec![NearSegment::Proximity {
+                operands: vec!["a".to_string(), "b".to_string()],
+                distances: vec![NEAR_MAX_DISTANCE],
+            }]
+        );
     }
 
     #[test]
-    fn rewrite_near_keeps_quoted_units_bound() {
-        // A quoted phrase stays one unit, so every one of its tokens is bound
-        // to the near[] phrase instead of only the last word before the gap.
+    fn parse_near_segments_keeps_quoted_units_bound() {
         assert_eq!(
-            rewrite_near_in_group("\"alpha beta\" near[3] gamma"),
-            "\"alpha beta gamma\"~3"
+            parse_near_segments("\"alpha beta\" near[3] gamma"),
+            vec![NearSegment::Proximity {
+                operands: vec!["alpha beta".to_string(), "gamma".to_string()],
+                distances: vec![3],
+            }]
         );
-        // Hyphenated identifiers are quoted by the search layer too; the
-        // sanitized parts stay inside the same slop phrase.
         assert_eq!(
-            rewrite_near_in_group("\"301-785-402-0\" near[2] gamma"),
-            "\"301 785 402 0 gamma\"~2"
+            parse_near_segments("\"301-785-402-0\" near[2] gamma"),
+            vec![NearSegment::Proximity {
+                operands: vec!["301-785-402-0".to_string(), "gamma".to_string()],
+                distances: vec![2],
+            }]
         );
-        // Unbound quoted units degrade to their plain tokens, as before.
-        assert_eq!(rewrite_near_in_group("\"alpha beta\""), "alpha beta");
         assert_eq!(
-            rewrite_near_in_group("\"alpha beta\" near[3]"),
-            "alpha beta"
+            parse_near_segments("\"near[3]\" near[2] gamma"),
+            vec![NearSegment::Proximity {
+                operands: vec!["near[3]".to_string(), "gamma".to_string()],
+                distances: vec![2],
+            }]
+        );
+        assert_eq!(
+            parse_near_segments("\"alpha beta\" near[3]"),
+            vec![NearSegment::Phrase("alpha beta".to_string())]
         );
     }
 
@@ -1883,6 +2609,480 @@ mod tests {
             index.search("quick near[1] lazy", 10, None).is_empty(),
             "near[1] must reject a 6-word gap"
         );
+        assert!(
+            index.search("quick near[4] lazy", 10, None).is_empty(),
+            "near[4] must reject a 5-intervening-word gap"
+        );
+    }
+
+    #[test]
+    fn near_operator_with_quoted_phrase_enforces_exact_phrase_at_proximity_site() {
+        let temp = temp_index("near-quoted-exact");
+        let index = temp.index.as_ref().unwrap();
+        add(
+            index,
+            "/tmp/kensaku/nq/good.txt",
+            "good.txt",
+            "alpha beta one two three gamma",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nq/false_pos.txt",
+            "false_pos.txt",
+            "alpha beta foo bar baz qux quux alpha x beta gamma",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nq/cjk_ok.txt",
+            "cjk_ok.txt",
+            "東京 one two rust",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nq/cjk_far.txt",
+            "cjk_far.txt",
+            "東京 one two three rust",
+        );
+        index.commit().unwrap();
+
+        let hits: Vec<String> = index
+            .search("\"alpha beta\" near[3] gamma", 10, None)
+            .into_iter()
+            .map(|m| m.filename)
+            .collect();
+        assert_eq!(hits, vec!["good.txt"]);
+
+        let cjk_hits: Vec<String> = index
+            .search("\"東京\" near[2] rust", 10, None)
+            .into_iter()
+            .map(|m| m.filename)
+            .collect();
+        assert_eq!(cjk_hits, vec!["cjk_ok.txt"]);
+
+        // Quoted literal "near[3]" next to a real near[2] operator
+        add(
+            index,
+            "/tmp/kensaku/nq/literal_near_ok.txt",
+            "literal_near_ok.txt",
+            "near 3 x gamma",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nq/literal_near_bad.txt",
+            "literal_near_bad.txt",
+            "near 3 foo bar baz qux near x 3 gamma",
+        );
+        index.commit().unwrap();
+
+        let literal_hits: Vec<String> = index
+            .search("\"near[3]\" near[2] gamma", 10, None)
+            .into_iter()
+            .map(|m| m.filename)
+            .collect();
+        assert_eq!(literal_hits, vec!["literal_near_ok.txt"]);
+    }
+
+    #[test]
+    fn proximity_query_seek_and_explain_across_multiple_docs() {
+        let temp = temp_index("near-seek-explain");
+        let index = temp.index.as_ref().unwrap();
+        // Interleave non-matching, partial-matching, and matching docs so
+        // Tantivy exercises `seek()` across doc IDs with a filter pushdown.
+        let docs = [
+            (
+                "d0.txt",
+                "alpha beta foo bar baz qux alpha x beta gamma",
+                "txt",
+            ),
+            ("d1.txt", "alpha beta one gamma", "md"),
+            ("d2.txt", "unrelated content only", "txt"),
+            ("d3.txt", "alpha beta one two gamma", "txt"),
+            ("d4.txt", "gamma alpha beta", "txt"),
+        ];
+        for (name, body, ext) in docs {
+            let path = format!("/tmp/kensaku/nse/{name}");
+            index
+                .add_or_update(
+                    Path::new(&path),
+                    name,
+                    body,
+                    0,
+                    body.len() as u64,
+                    Some(ext),
+                )
+                .unwrap();
+        }
+        index.commit().unwrap();
+
+        let filters = ContentFilters {
+            ext: Some("txt".to_string()),
+            ..Default::default()
+        };
+        let groups = [ContentGroup::proximity(
+            FieldKind::Content,
+            vec!["alpha beta", "gamma"],
+            vec![2],
+        )];
+        let outcome = index.search_groups_filtered_query(&groups, &[], 10, None, &filters);
+        let mut names: Vec<String> = outcome.matches.into_iter().map(|m| m.filename).collect();
+        names.sort();
+        assert_eq!(names, vec!["d3.txt", "d4.txt"]);
+
+        // Verify `explain()` succeeds for a matching doc and errors for a miss.
+        let searcher = index.reader.searcher();
+        let query = index
+            .parse_content_groups(&groups)
+            .expect("proximity query");
+        let mut explained_hits = 0usize;
+        let mut explained_misses = 0usize;
+        for (segment_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
+            for doc_id in 0..seg_reader.max_doc() {
+                let addr = tantivy::DocAddress::new(segment_ord as u32, doc_id);
+                if query.explain(&searcher, addr).is_ok() {
+                    explained_hits += 1;
+                } else {
+                    explained_misses += 1;
+                }
+            }
+        }
+        assert_eq!(explained_hits, 3); // d1, d3, d4 (without ext filter)
+        assert_eq!(explained_misses, 2); // d0, d2
+    }
+
+    #[test]
+    fn proximity_preserves_token_offsets_across_dropped_long_tokens() {
+        let temp = temp_index("near-long-token-offset");
+        let index = temp.index.as_ref().unwrap();
+        let long_tok = "a".repeat(45);
+        add(
+            index,
+            "/tmp/kensaku/nlt/with_long.txt",
+            "with_long.txt",
+            &format!("alpha {long_tok} beta one two gamma"),
+        );
+        add(
+            index,
+            "/tmp/kensaku/nlt/without_long.txt",
+            "without_long.txt",
+            "alpha beta one two gamma",
+        );
+        index.commit().unwrap();
+
+        let phrase = format!("alpha {long_tok} beta");
+        let query = format!("\"{phrase}\" near[2] gamma");
+        let hits: Vec<String> = index
+            .search(&query, 10, None)
+            .into_iter()
+            .map(|m| m.filename)
+            .collect();
+        assert_eq!(hits, vec!["with_long.txt"]);
+
+        // Single-operand fallback (when the other operand has no tokens) must
+        // preserve the same relative offsets via PhraseQuery::new_with_offset.
+        let fallback_groups = [ContentGroup::proximity(
+            FieldKind::Content,
+            vec![phrase.as_str(), "---"],
+            vec![2],
+        )];
+        let fallback_hits: Vec<String> = index
+            .search_groups_with_regex_query(&fallback_groups, &[], 10, None)
+            .matches
+            .into_iter()
+            .map(|m| m.filename)
+            .collect();
+        assert_eq!(fallback_hits, vec!["with_long.txt"]);
+    }
+
+    #[test]
+    fn proximity_match_count_and_bm25_score_are_symmetric_under_operand_reversal() {
+        let temp = temp_index("near-symmetric");
+        let index = temp.index.as_ref().unwrap();
+        // Equal-length docs (3 tokens each) so BM25 fieldnorm is identical.
+        add(
+            index,
+            "/tmp/kensaku/nsym/aba.txt",
+            "aba.txt",
+            "alpha beta alpha",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/bab.txt",
+            "bab.txt",
+            "beta alpha beta",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/single.txt",
+            "single.txt",
+            "alpha beta filler",
+        );
+        // 3-operand asymmetric chain doc:
+        // a at [0, 2], b at [1], c at [3, 5] -> with a near[0] b near[2] c:
+        // a@0->b@1 (gap 0), a@2->b@1 (gap 0); b@1->c@3 (gap 1 <= 2), b@1->c@5 (gap 3 > 2).
+        // Total valid chains = 2 (0->1->3 and 2->1->3).
+        // Also test a near[1] b near[1] c vs c near[1] b near[1] a on a doc with
+        // different multiplicities at each end:
+        // "a a b c" -> a:[0,1], b:[2], c:[3] -> both a@0 (gap 1) and a@1 (gap 0) reach b@2,
+        // and b@2 reaches c@3 (gap 0) => 2 chains in both directions.
+        add(
+            index,
+            "/tmp/kensaku/nsym/chain3.txt",
+            "chain3.txt",
+            "a a b c filler a b x c c",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/chain3_uneq.txt",
+            "chain3_uneq.txt",
+            "a b a x c",
+        );
+        // Self-proximity docs
+        add(
+            index,
+            "/tmp/kensaku/nsym/self_one.txt",
+            "self_one.txt",
+            "solo",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/self_two.txt",
+            "self_two.txt",
+            "solo mid solo",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/self_far.txt",
+            "self_far.txt",
+            "solo x y solo",
+        );
+        index.commit().unwrap();
+
+        let match_counts_by_name = |operands: &[&str], distances: &[u32]| -> HashMap<String, u32> {
+            let searcher = index.reader.searcher();
+            let op_tokens: Vec<Vec<(String, u32)>> = operands
+                .iter()
+                .map(|op| {
+                    op.split_whitespace()
+                        .enumerate()
+                        .map(|(i, t)| (t.to_string(), i as u32))
+                        .collect()
+                })
+                .collect();
+            let query = ProximityQuery::new(index.content_field, &op_tokens, distances.to_vec());
+            let weight = ProximityWeight {
+                field: query.field,
+                unique_terms: query.unique_terms.clone(),
+                operands: query.operands.clone(),
+                distances: query.distances.clone(),
+                bm25_weight: None,
+            };
+            let mut counts = HashMap::new();
+            for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
+                if let Some(mut scorer) = weight.build_scorer(seg_reader, 1.0).unwrap() {
+                    while scorer.doc() != TERMINATED {
+                        let doc_addr = tantivy::DocAddress::new(seg_ord as u32, scorer.doc());
+                        let doc: TantivyDocument = searcher.doc(doc_addr).unwrap();
+                        let name = doc
+                            .get_first(index.filename_field)
+                            .and_then(|v| v.as_str())
+                            .unwrap()
+                            .to_string();
+                        counts.insert(name, scorer.match_count);
+                        scorer.advance();
+                    }
+                }
+            }
+            counts
+        };
+
+        let ab_counts = match_counts_by_name(&["alpha", "beta"], &[0]);
+        let ba_counts = match_counts_by_name(&["beta", "alpha"], &[0]);
+        assert_eq!(ab_counts, ba_counts);
+        assert_eq!(ab_counts["aba.txt"], 2);
+        assert_eq!(ab_counts["bab.txt"], 2);
+        assert_eq!(ab_counts["single.txt"], 1);
+
+        let scores_by_name = |query: &str| -> HashMap<String, f32> {
+            index
+                .search(query, 10, None)
+                .into_iter()
+                .map(|m| (m.filename, m.score))
+                .collect()
+        };
+
+        let ab = scores_by_name("alpha near[0] beta");
+        let ba = scores_by_name("beta near[0] alpha");
+        assert_eq!(ab.len(), 3);
+        assert_eq!(ba.len(), 3);
+        assert_eq!(
+            ab["aba.txt"], ba["aba.txt"],
+            "aba.txt score must be identical for alpha near[0] beta vs beta near[0] alpha"
+        );
+        assert_eq!(
+            ab["bab.txt"], ba["bab.txt"],
+            "bab.txt score must be identical for alpha near[0] beta vs beta near[0] alpha"
+        );
+        assert_eq!(
+            ab["aba.txt"], ab["bab.txt"],
+            "alpha beta alpha and beta alpha beta both have 2 adjacent pairs and equal length"
+        );
+        assert!(
+            ab["aba.txt"] > ab["single.txt"],
+            "2-pair docs must outrank 1-pair doc of equal length"
+        );
+
+        // 3-operand chain reversal with both equal and unequal distances.
+        // chain3_uneq.txt ("a b a x c") has gap 2 between b@1 and c@4, so it
+        // matches a near[0] b near[2] c (count 2) but not a near[1] b near[1] c.
+        let fwd_eq_counts = match_counts_by_name(&["a", "b", "c"], &[1, 1]);
+        let rev_eq_counts = match_counts_by_name(&["c", "b", "a"], &[1, 1]);
+        assert_eq!(fwd_eq_counts, rev_eq_counts);
+        assert_eq!(fwd_eq_counts.len(), 1);
+        assert_eq!(fwd_eq_counts["chain3.txt"], 3);
+
+        let fwd_eq = scores_by_name("a near[1] b near[1] c");
+        let rev_eq = scores_by_name("c near[1] b near[1] a");
+        assert_eq!(fwd_eq.len(), 1);
+        assert_eq!(fwd_eq["chain3.txt"], rev_eq["chain3.txt"]);
+
+        // Under a near[0] b near[2] c on "a a b c filler a b x c c":
+        // valid chains are (1,2,3), (5,6,3), (5,6,8), (5,6,9) => 4.
+        let fwd_uneq_counts = match_counts_by_name(&["a", "b", "c"], &[0, 2]);
+        let rev_uneq_counts = match_counts_by_name(&["c", "b", "a"], &[2, 0]);
+        assert_eq!(fwd_uneq_counts, rev_uneq_counts);
+        assert_eq!(fwd_uneq_counts["chain3.txt"], 4);
+        assert_eq!(fwd_uneq_counts["chain3_uneq.txt"], 2);
+
+        let fwd_uneq = scores_by_name("a near[0] b near[2] c");
+        let rev_uneq = scores_by_name("c near[2] b near[0] a");
+        assert_eq!(fwd_uneq.len(), 2);
+        assert_eq!(fwd_uneq["chain3.txt"], rev_uneq["chain3.txt"]);
+        assert_eq!(fwd_uneq["chain3_uneq.txt"], rev_uneq["chain3_uneq.txt"]);
+
+        // Identical-operand self-proximity excludes a == b.
+        let self_counts = match_counts_by_name(&["solo", "solo"], &[1]);
+        assert_eq!(self_counts.len(), 1);
+        assert_eq!(self_counts["self_two.txt"], 2);
+        let self_hits: Vec<String> = index
+            .search("solo near[1] solo", 10, None)
+            .into_iter()
+            .map(|m| m.filename)
+            .collect();
+        assert_eq!(self_hits, vec!["self_two.txt"]);
+    }
+
+    #[test]
+    fn count_reachable_spans_matches_bruteforce_and_saturates_u32() {
+        let brute_force =
+            |prev: &[SpanCount], next: &[(u32, u32)], max_gap: u32| -> Vec<SpanCount> {
+                let mut out = Vec::new();
+                for &b in next {
+                    let mut sum: u128 = 0;
+                    for p in prev {
+                        if spans_within_gap(p.span, b, max_gap) {
+                            sum += u128::from(p.count);
+                        }
+                    }
+                    if sum > 0 {
+                        out.push(SpanCount {
+                            span: b,
+                            count: sum.min(u128::from(u32::MAX)) as u32,
+                        });
+                    }
+                }
+                out
+            };
+
+        let cases = [
+            // Adjacent, sparse gaps (lo == hi), and overlapping multi-token spans
+            (
+                vec![
+                    SpanCount {
+                        span: (0, 1),
+                        count: 2,
+                    },
+                    SpanCount {
+                        span: (2, 3),
+                        count: 3,
+                    },
+                    SpanCount {
+                        span: (10, 11),
+                        count: 5,
+                    },
+                ],
+                vec![(1, 1), (5, 5), (9, 9), (11, 11), (20, 20)],
+                1,
+            ),
+            // Identical spans excluded (a == b)
+            (
+                vec![
+                    SpanCount {
+                        span: (0, 0),
+                        count: 4,
+                    },
+                    SpanCount {
+                        span: (1, 1),
+                        count: 7,
+                    },
+                    SpanCount {
+                        span: (2, 2),
+                        count: 9,
+                    },
+                    SpanCount {
+                        span: (6, 6),
+                        count: 11,
+                    },
+                ],
+                vec![(0, 0), (1, 1), (2, 2), (6, 6)],
+                1,
+            ),
+            // Exact u32::MAX saturation with subsequent window eviction and self-exclusion:
+            // Naive saturating_add/saturating_sub in u32 would undercount after eviction.
+            (
+                vec![
+                    SpanCount {
+                        span: (0, 0),
+                        count: u32::MAX,
+                    },
+                    SpanCount {
+                        span: (1, 1),
+                        count: u32::MAX,
+                    },
+                    SpanCount {
+                        span: (2, 2),
+                        count: 10,
+                    },
+                    SpanCount {
+                        span: (4, 4),
+                        count: 5,
+                    },
+                ],
+                vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)],
+                1,
+            ),
+            // max_gap == u32::MAX overflow safety
+            (
+                vec![
+                    SpanCount {
+                        span: (0, 0),
+                        count: 3,
+                    },
+                    SpanCount {
+                        span: (u32::MAX - 1, u32::MAX - 1),
+                        count: 4,
+                    },
+                ],
+                vec![(0, 0), (u32::MAX, u32::MAX)],
+                u32::MAX,
+            ),
+        ];
+
+        let mut got = Vec::new();
+        for (prev, next, max_gap) in cases {
+            let expected = brute_force(&prev, &next, max_gap);
+            count_reachable_spans(&prev, &next, max_gap, &mut got);
+            assert_eq!(got, expected, "mismatch for max_gap={max_gap}");
+        }
     }
 
     #[test]
