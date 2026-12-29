@@ -1,0 +1,165 @@
+{
+  "placeholder": "파일, 내용, 의미로 검색…",
+  "command": "명령",
+  "clearInput": "지우기 (Esc)",
+  "placeholderEmpty": "입력해서 검색",
+  "placeholders": {
+    "everything": "전체 검색",
+    "invoice": "청구서 modified:<7d",
+    "pdf": "type:pdf in:~/Projects",
+    "chart": "차트가 있는 스크린샷"
+  },
+  "resultCount": "결과 {{count}}개",
+  "resultCount_one": "결과 {{count}}개",
+  "resultCount_other": "결과 {{count}}개",
+  "modes": {
+    "ranked": "순위순",
+    "exhaustive": "전체"
+  },
+  "sort": {
+    "best": "관련도순",
+    "newest": "최신순",
+    "oldest": "오래된순",
+    "largest": "큰 파일순",
+    "name": "이름순",
+    "label": "결과 정렬"
+  },
+  "view": {
+    "grid": "그리드 보기",
+    "list": "목록 보기",
+    "layout": "레이아웃",
+    "gridShort": "그리드",
+    "listShort": "목록"
+  },
+  "saveSearch": "이 검색 저장",
+  "saveName": "검색 이름 정하기",
+  "understoodAs": "이렇게 이해했어요",
+  "removeInterpretation": "“{{source}}” 제거",
+  "removeFilter": "{{filter}} 필터 제거",
+  "removeFilters": "필터 제거",
+  "tryPdf": "type:pdf로 해보기",
+  "onlyFolders": "폴더만 나왔어요",
+  "noResultsNothing": "아직 {{query}}(이)라는 항목이 없습니다.",
+  "settingsTitle": "설정",
+  "toast": {
+    "pathCopied": "경로를 복사했습니다",
+    "copied": "파일 {{count}}개를 복사했습니다",
+    "moved": "파일 {{count}}개를 옮겼습니다",
+    "transferPartial": "완료 {{done}}, 건너뜀 {{skipped}}, 실패 {{failed}}"
+  },
+  "filters": {
+    "type": "종류",
+    "ext": "확장자",
+    "in": "폴더",
+    "modified": "수정한 날짜",
+    "size": "크기",
+    "clear": "필터 지우기",
+    "addFilter": "필터 추가"
+  },
+  "slashMenu": {
+    "search": "검색",
+    "filter": "필터",
+    "help": "도움말",
+    "settings": "설정",
+    "reindex": "다시 색인",
+    "recent": "최근 검색어"
+  },
+  "slash": {
+    "images": "스크린샷과 사진",
+    "pdf": "PDF 문서",
+    "docs": "문서와 노트",
+    "code": "소스·설정 파일",
+    "media": "오디오와 동영상",
+    "recent": "지난 일주일간 바뀐 파일",
+    "errors": "오류 메시지 검색",
+    "diagrams": "다이어그램 검색",
+    "dupes": "중복 파일과 이미지 찾기",
+    "reindex": "감시 폴더 다시 탐색",
+    "doctor": "색인 상태 보고서",
+    "settings": "설정 열기"
+  },
+  "contextMenu": {
+    "open": "열기",
+    "reveal": "폴더에서 보기",
+    "copyPath": "경로 복사",
+    "copyName": "이름 복사",
+    "details": "상세 정보",
+    "preview": "미리보기",
+    "quickLook": "훑어보기",
+    "copyTo": "파일 {{count}}개 복사할 위치…",
+    "moveTo": "파일 {{count}}개 옮길 위치…",
+    "clearSelection": "선택 해제"
+  },
+  "empty": {
+    "noResults": "결과 없음",
+    "noResultsHint": "다른 검색어를 쓰거나 필터를 넓혀 보세요.",
+    "noIndex": "아직 색인이 없습니다",
+    "noIndexHint": "설정 마법사에서 폴더를 골라 색인을 시작하세요."
+  },
+  "chips": {
+    "remove": "제거",
+    "excluded": "제외됨. 클릭하면 해제",
+    "includeHint": "클릭하면 포함, Alt+클릭하면 제외"
+  },
+  "categories": {
+    "all": "전체",
+    "file": "파일",
+    "folder": "폴더",
+    "image": "이미지",
+    "doc": "문서",
+    "code": "코드",
+    "media": "미디어",
+    "archive": "압축 파일",
+    "recent": "최근"
+  },
+  "interpretation": {
+    "sort": {
+      "newest": "정렬: 최신순",
+      "oldest": "정렬: 오래된순",
+      "largest": "정렬: 큰 파일순"
+    },
+    "time": {
+      "today": "수정: 오늘",
+      "yesterday": "수정: 어제",
+      "last7Days": "수정: 최근 7일",
+      "last30Days": "수정: 최근 30일",
+      "lastYear": "수정: 작년",
+      "lastWeekday": "수정: 지난 {{weekday}}",
+      "daysAgo": "수정: {{count}}일 전"
+    },
+    "weekday": {
+      "monday": "월요일",
+      "tuesday": "화요일",
+      "wednesday": "수요일",
+      "thursday": "목요일",
+      "friday": "금요일",
+      "saturday": "토요일",
+      "sunday": "일요일"
+    },
+    "sizeUnder": "크기: {{value}} 미만",
+    "sizeOver": "크기: {{value}} 초과",
+    "visual": "시각: 이미지",
+    "type": {
+      "images": "종류: 이미지",
+      "pdf": "종류: PDF",
+      "media": "종류: 미디어",
+      "code": "종류: 코드",
+      "documents": "종류: 문서",
+      "folders": "종류: 폴더",
+      "archives": "종류: 압축 파일",
+      "logs": "종류: 로그"
+    },
+    "in": "위치: {{place}}",
+    "place": {
+      "projects": "위치: Projects",
+      "downloads": "위치: 다운로드",
+      "documents": "위치: 문서",
+      "desktop": "위치: 데스크탑",
+      "pictures": "위치: 사진",
+      "videos": "위치: 동영상",
+      "music": "위치: 음악",
+      "work": "위치: Work"
+    },
+    "alias": "별칭: {{term}}"
+  }
+}

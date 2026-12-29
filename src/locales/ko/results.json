@@ -1,0 +1,23 @@
+{
+  "hover": {
+    "folder": "폴더"
+  },
+  "loadingMore": "더 불러오는 중",
+  "duplicates": {
+    "title": "중복 파일",
+    "subtitle": "내용이 똑같은 파일과 거의 같은 이미지입니다. 여기서는 확인만 하고, 삭제는 파일 관리자에서 하세요.",
+    "close": "닫기",
+    "finding": "중복 파일 찾는 중…",
+    "none": "중복 파일이 없습니다.",
+    "noneHint": "내용이 같은 파일, 연속 스크린샷, 비슷한 이미지가 여기에 표시됩니다.",
+    "kindBurst": "연속 스크린샷",
+    "kindExact": "같은 내용",
+    "kindPerceptual": "비슷한 이미지",
+    "files": "파일 {{count}}개",
+    "openFile": "파일 열기",
+    "copyPath": "경로 복사",
+    "reveal": "폴더에서 보기",
+    "copied": "복사됨",
+    "loadFailed": "중복 파일을 확인하지 못했습니다: {{error}}"
+  }
+}

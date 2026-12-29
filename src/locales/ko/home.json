@@ -1,0 +1,20 @@
+{
+  "opened": "{{time}} 열어 봄",
+  "saved": "저장한 검색",
+  "recent": "최근",
+  "recentSearches": "최근 검색",
+  "clearRecentSearches": "지우기",
+  "emptyHint": "친구에게 설명하듯 파일을 찾아보세요.",
+  "suggestions": {
+    "resume": "최신 이력서",
+    "screenshots": "지난주 스크린샷",
+    "videos": "용량 큰 동영상",
+    "invoice": "청구서"
+  },
+  "suggestionQueries": {
+    "resume": "latest 이력서",
+    "screenshots": "스크린샷 type:image modified:<7d",
+    "videos": "size:>100mb type:video",
+    "invoice": "청구서"
+  }
+}

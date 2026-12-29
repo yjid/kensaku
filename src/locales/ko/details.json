@@ -1,0 +1,23 @@
+{
+  "title": "상세 정보",
+  "location": "위치",
+  "size": "크기",
+  "modified": "수정한 날짜",
+  "matchedBy": "일치 기준",
+  "score": "점수",
+  "done": "완료",
+  "match": {
+    "fileName": "파일 이름",
+    "content": "파일 내용",
+    "contentFolded": "내용 (유사 일치)",
+    "semantic": "의미",
+    "both": "이름과 내용"
+  },
+  "preview": {
+    "title": "미리보기",
+    "open": "열기",
+    "loading": "미리보기 불러오는 중…",
+    "unavailable": "이 파일 형식은 미리볼 수 없습니다",
+    "close": "닫기"
+  }
+}

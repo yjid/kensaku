@@ -5,6 +5,11 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Korean interface** (#301): every UI string — search, results, settings,
+  setup, help, and release notes — is available in Korean. Pick it under
+  Settings → General → Language, or leave Auto to follow a Korean system locale.
+
 ## [1.0.21] — 2026-12-27
 
 ### Added

@@ -35,10 +35,22 @@ import ruSetup from "../locales/ru/setup.json";
 import ruErrors from "../locales/ru/errors.json";
 import ruWhatsNew from "../locales/ru/whatsNew.json";
 
+import koCommon from "../locales/ko/common.json";
+import koSearch from "../locales/ko/search.json";
+import koHome from "../locales/ko/home.json";
+import koResults from "../locales/ko/results.json";
+import koDetails from "../locales/ko/details.json";
+import koHelp from "../locales/ko/help.json";
+import koSettings from "../locales/ko/settings.json";
+import koSetup from "../locales/ko/setup.json";
+import koErrors from "../locales/ko/errors.json";
+import koWhatsNew from "../locales/ko/whatsNew.json";
+
 export const SUPPORTED_LANGUAGES = {
   en: "English",
   zh: "中文",
   ru: "Русский",
+  ko: "한국어",
 } as const;
 
 export type SupportedLanguage = keyof typeof SUPPORTED_LANGUAGES;
@@ -79,6 +91,18 @@ const resources = {
     setup: ruSetup,
     errors: ruErrors,
     whatsNew: ruWhatsNew,
+  },
+  ko: {
+    common: koCommon,
+    search: koSearch,
+    home: koHome,
+    results: koResults,
+    details: koDetails,
+    help: koHelp,
+    settings: koSettings,
+    setup: koSetup,
+    errors: koErrors,
+    whatsNew: koWhatsNew,
   },
 };
 

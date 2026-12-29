@@ -1,0 +1,79 @@
+{
+  "app": {
+    "name": "Kensaku"
+  },
+  "actions": {
+    "close": "닫기",
+    "cancel": "취소",
+    "save": "저장",
+    "copy": "복사",
+    "open": "열기",
+    "reveal": "폴더에서 보기",
+    "details": "상세 정보",
+    "preview": "미리보기",
+    "search": "검색",
+    "retry": "다시 시도",
+    "reset": "초기화"
+  },
+  "units": {
+    "folder": "폴더",
+    "files": "파일",
+    "folders": "폴더",
+    "results": "결과",
+    "result_one": "결과",
+    "result_other": "결과"
+  },
+  "time": {
+    "justNow": "방금",
+    "minutesAgo": "{{count}}분 전",
+    "hoursAgo": "{{count}}시간 전",
+    "daysAgo": "{{count}}일 전",
+    "monthsAgo": "{{count}}개월 전",
+    "yearsAgo": "{{count}}년 전",
+    "duration": {
+      "zero": "0초",
+      "seconds": "{{count}}초",
+      "minutesSeconds": "{{minutes}}분 {{seconds}}초",
+      "hours": "{{hours}}시간 {{minutes}}분"
+    }
+  },
+  "status": {
+    "loading": "불러오는 중…",
+    "indexing": "색인 중…",
+    "verifying": "파일 확인 중…",
+    "ready": "준비됨",
+    "paused": "색인 일시 중지됨",
+    "rebuilding": "색인 다시 만드는 중…",
+    "indexingProgress": "색인 중 {{done}}/{{total}}",
+    "indexingFiles": "파일 {{count}}개 색인 중",
+    "embedding": "파일 {{count}}개 · 의미 색인 만드는 중",
+    "filesCount": "파일 {{count}}개"
+  },
+  "health": {
+    "issue_one": "상태 문제 {{count}}개 — 상태 보기",
+    "issue_other": "상태 문제 {{count}}개 — 상태 보기",
+    "issuesShort_one": "문제 {{count}}개",
+    "issuesShort_other": "문제 {{count}}개",
+    "ok": "색인 상태 정상"
+  },
+  "update": {
+    "available": "업데이트 있음: {{version}}",
+    "label": "업데이트",
+    "availableShort": "{{version}} 업데이트",
+    "downloading": "다운로드 중 {{percent}}%",
+    "downloadingUnknown": "다운로드 중…",
+    "downloadingTitle": "Kensaku {{version}} 다운로드 중",
+    "ready": "재시작하여 업데이트",
+    "readyTitle": "업데이트를 받았습니다. 클릭하면 설치 후 재시작합니다.",
+    "restarting": "{{seconds}}초 후 재시작",
+    "restartingTitle": "업데이트 설치를 마치기 위해 {{seconds}}초 후 Kensaku가 재시작됩니다.",
+    "deferred": "색인이 끝나면 업데이트",
+    "deferredTitle": "색인이 끝나면 업데이트가 설치되고 Kensaku가 자동으로 재시작됩니다.",
+    "failed": "업데이트 실패",
+    "failedTitle": "업데이트를 다운로드하지 못했습니다."
+  },
+  "stepper": {
+    "decrease": "줄이기",
+    "increase": "늘리기"
+  }
+}

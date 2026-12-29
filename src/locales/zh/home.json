@@ -10,5 +10,11 @@
     "screenshots": "上周的截图",
     "videos": "大视频",
     "invoice": "发票"
+  },
+  "suggestionQueries": {
+    "resume": "最新的简历",
+    "screenshots": "上周的截图",
+    "videos": "大视频",
+    "invoice": "发票"
   }
 }

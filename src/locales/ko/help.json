@@ -1,0 +1,36 @@
+{
+  "title": "검색하는 법",
+  "keyboard": "키보드",
+  "filters": "필터",
+  "keys": {
+    "showHide": "창 표시/숨기기 (런처 모드)",
+    "moveResults": "결과로 이동하고 결과 사이를 이동",
+    "moveRow": "결과 안에서 같은 줄 이동",
+    "previewResults": "결과 안에서 미리보기",
+    "previewAnywhere": "어디서든 미리보기",
+    "openFile": "선택한 파일 열기",
+    "showFolder": "폴더에서 보기",
+    "copyPath": "선택한 경로 복사 (선택한 텍스트가 없을 때)",
+    "selectMany": "여러 결과를 선택한 뒤 오른쪽 클릭으로 복사하거나 이동",
+    "details": "선택한 파일의 상세 정보",
+    "settings": "설정",
+    "thisSheet": "이 도움말",
+    "escape": "대화상자 닫기, 검색어 지우기, 그다음 숨기기 (런처 모드)",
+    "toggleView": "그리드 / 목록 보기 전환"
+  },
+  "filterDescriptions": {
+    "type": "종류 또는 확장자",
+    "ext": "정확한 확장자",
+    "in": "특정 폴더로 범위 제한",
+    "path": "경로에 포함된 문자열",
+    "modified": "7일 이내에 바뀐 파일 (1h, 30d, 7d..30d)",
+    "size": "크기 범위 (kb, mb, gb)",
+    "aliases": "종류 별칭",
+    "lang": "확장자의 언어 계열",
+    "name": "파일 이름에서만 찾기",
+    "content": "파일 내용에서만 찾기",
+    "regex": "정규식",
+    "time": "시간 여행 필터",
+    "near": "5단어 이내에 있는 검색어"
+  }
+}

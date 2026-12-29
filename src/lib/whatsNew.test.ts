@@ -5,6 +5,7 @@ import { whatsNewItems, whatsNewKey } from "./whatsNew";
 import en from "../locales/en/whatsNew.json";
 import ru from "../locales/ru/whatsNew.json";
 import zh from "../locales/zh/whatsNew.json";
+import ko from "../locales/ko/whatsNew.json";
 import { version } from "../../package.json";
 
 const current = whatsNewKey(version);
@@ -20,7 +21,7 @@ describe("whatsNewKey", () => {
 
 describe("bundled release notes", () => {
   it("has notes for the version this branch ships", () => {
-    for (const [lang, data] of Object.entries({ en, ru, zh })) {
+    for (const [lang, data] of Object.entries({ en, ru, zh, ko })) {
       const items = (data as Record<string, string[]>)[current];
       expect(Array.isArray(items), `${lang} is missing ${current} notes`).toBe(true);
       expect(items.length).toBeGreaterThanOrEqual(3);
@@ -29,7 +30,7 @@ describe("bundled release notes", () => {
   });
 
   it("keeps the same number of bullets in every language", () => {
-    const counts = [en, ru, zh].map((data) => (data as Record<string, string[]>)[current].length);
+    const counts = [en, ru, zh, ko].map((data) => (data as Record<string, string[]>)[current].length);
     expect(new Set(counts).size).toBe(1);
   });
 });
