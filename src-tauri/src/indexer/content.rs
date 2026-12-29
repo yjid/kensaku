@@ -1528,11 +1528,15 @@ pub fn is_plain_text_extension(ext_opt: Option<&str>) -> bool {
         "swift",
         "r",
         "lua",
+        "scala",
+        "dart",
         "vim",
         "sh",
         "bash",
         "zsh",
         "fish",
+        "ps1",
+        "bat",
         "sql",
         // Web
         "html",
@@ -1621,7 +1625,8 @@ pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
         file.take(SNIPPET_READ_LIMIT)
             .read_to_end(&mut buffer)
             .ok()?;
-        let text = String::from_utf8_lossy(&buffer);
+        let text = crate::indexer::extract::text::decode_utf16_bom_preview(&buffer)
+            .unwrap_or_else(|| String::from_utf8_lossy(&buffer).into_owned());
         return ContentIndex::extract_snippet_from_text(&text, query);
     }
 
@@ -1685,6 +1690,8 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "swift",
         "r",
         "lua",
+        "scala",
+        "dart",
         "vim",
         "vue",
         "svelte",
@@ -1695,6 +1702,9 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "tex",
         "graphql",
         "proto",
+        // Scripts
+        "ps1",
+        "bat",
         // Documents & Office (PR 5)
         "pdf",
         "doc",
@@ -2526,6 +2536,93 @@ mod tests {
             );
         }
         assert!(!is_plain_text_extension(None));
+    }
+
+    #[test]
+    fn script_extensions_are_indexed_and_read_as_plain_text() {
+        for extension in ["ps1", "bat", "scala", "dart", "PS1", "Bat"] {
+            assert!(
+                is_plain_text_extension(Some(extension)),
+                "{extension} must be read as plain text"
+            );
+            assert!(
+                is_indexable_extension(Some(extension)),
+                "{extension} must be indexed"
+            );
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for extension in ["ps1", "bat", "scala", "dart"] {
+            let path = std::env::temp_dir().join(format!(
+                "kensaku-script-snippet-{}-{nanos}.{extension}",
+                std::process::id()
+            ));
+            let line = format!("Write-Output \"unique-{extension}-needle\"");
+            fs::write(&path, format!("{line}\n")).unwrap();
+            let snippet = snippet_for_path(&path, "unique");
+            let format = crate::indexer::extract::sniff_format(&path);
+            let _ = fs::remove_file(&path);
+            assert_eq!(
+                format,
+                crate::indexer::extract::DocumentFormat::PlainText,
+                "{extension} format"
+            );
+            assert_eq!(
+                snippet.as_deref(),
+                Some(line.as_str()),
+                "{extension} snippet"
+            );
+        }
+    }
+
+    #[test]
+    fn utf16_script_snippet_uses_the_text_decoder() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kensaku-utf16-snippet-{}-{nanos}.ps1",
+            std::process::id()
+        ));
+        let line = "Write-Output \"utf16-needle\"";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in line.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, &bytes).unwrap();
+        let snippet = snippet_for_path(&path, "utf16-needle");
+        let _ = fs::remove_file(&path);
+        assert_eq!(snippet.as_deref(), Some(line));
+    }
+
+    #[test]
+    fn utf16_surrogate_pair_at_preview_limit_keeps_snippet() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kensaku-utf16-boundary-{}-{nanos}.ps1",
+            std::process::id()
+        ));
+        let mut text = String::from("boundary-needle ");
+        while text.encode_utf16().count() < 32766 {
+            text.push('a');
+        }
+        text.push('😀'); // the high surrogate lands on the last unit of the 64 KB preview
+        text.push_str(" tail");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, &bytes).unwrap();
+        let snippet = snippet_for_path(&path, "boundary-needle");
+        let _ = fs::remove_file(&path);
+        assert!(snippet.is_some_and(|s| s.starts_with("boundary-needle")));
     }
 
     #[test]

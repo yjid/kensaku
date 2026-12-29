@@ -29,6 +29,36 @@ pub(crate) fn decode_utf16_bom(buffer: &[u8]) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
+/// Decodes a UTF-16 buffer that may have been cut at a preview limit.
+///
+/// Unlike [`decode_utf16_bom`], a final unpaired high surrogate is dropped
+/// before decoding, because a bounded preview can split a surrogate pair.
+/// Any other invalid sequence still returns `None`.
+pub(crate) fn decode_utf16_bom_preview(buffer: &[u8]) -> Option<String> {
+    if let Some(text) = decode_utf16_bom(buffer) {
+        return Some(text);
+    }
+    let big_endian = match buffer.first_chunk::<2>() {
+        Some([0xFF, 0xFE]) => false,
+        Some([0xFE, 0xFF]) => true,
+        _ => return None,
+    };
+    let usable = 2 + ((buffer.len() - 2) / 2) * 2;
+    if usable < 4 {
+        return None;
+    }
+    let last = &buffer[usable - 2..usable];
+    let unit = if big_endian {
+        u16::from_be_bytes([last[0], last[1]])
+    } else {
+        u16::from_le_bytes([last[0], last[1]])
+    };
+    if !(0xD800..=0xDBFF).contains(&unit) {
+        return None;
+    }
+    decode_utf16_bom(&buffer[..usable - 2])
+}
+
 pub fn extract_text(path: &Path, max_bytes: usize) -> Option<String> {
     let markdown = super::markdown::is_markdown(path);
     let text = read_text(path, max_bytes, !markdown)?;
@@ -239,6 +269,21 @@ mod tests {
         assert_eq!(decode_utf16_bom(b"plain ascii"), None);
         assert_eq!(decode_utf16_bom(b"x"), None);
         assert_eq!(decode_utf16_bom(&[0xFF, 0xFE]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn preview_decode_drops_only_a_trailing_high_surrogate() {
+        let cut = [0xFF, 0xFE, 0x41, 0x00, 0x3D, 0xD8];
+        assert_eq!(decode_utf16_bom(&cut), None);
+        assert_eq!(decode_utf16_bom_preview(&cut).as_deref(), Some("A"));
+
+        let middle = [0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00];
+        assert_eq!(decode_utf16_bom_preview(&middle), None);
+
+        let two_bad = [0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00, 0x3D, 0xD8];
+        assert_eq!(decode_utf16_bom_preview(&two_bad), None);
+
+        assert_eq!(decode_utf16_bom_preview(b"plain ascii"), None);
     }
 
     #[test]

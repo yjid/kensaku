@@ -75,8 +75,8 @@ Kensaku indexes source code and structured data files natively. Comments, string
 |---|---|---|
 | **Systems & Native** | Rust, C, C++, Go, Swift | `.rs`, `.c`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hpp`, `.go`, `.swift` |
 | **Web & Scripting** | TypeScript, JavaScript, Python, Ruby, PHP, Lua, R | `.ts`, `.tsx`, `.js`, `.jsx`, `.py`, `.rb`, `.php`, `.lua`, `.r` |
-| **JVM & Mobile** | Java, Kotlin | `.java`, `.kt` |
-| **Shell & Terminal** | Bash, POSIX Shell, Zsh, Fish | `.sh`, `.bash`, `.zsh`, `.fish` |
+| **JVM & Mobile** | Java, Kotlin, Scala, Dart | `.java`, `.kt`, `.scala`, `.dart` |
+| **Shell & Terminal** | Bash, POSIX Shell, Zsh, Fish, PowerShell, Batch | `.sh`, `.bash`, `.zsh`, `.fish`, `.ps1`, `.bat` |
 | **Markup & Styles** | HTML, CSS, SCSS, Markdown, LaTeX, Vue, Svelte, Astro | `.html`, `.htm`, `.css`, `.scss`, `.md`, `.markdown`, `.tex`, `.vue`, `.svelte`, `.astro` |
 | **Data & Query** | JSON, YAML, TOML, XML, CSV, SQL, GraphQL, Protobuf | `.json`, `.yaml`, `.yml`, `.toml`, `.xml`, `.csv`, `.sql`, `.graphql`, `.proto` |
 | **Config & Build** | Docker, Make, Environment, Config, Logs, Git | `Dockerfile`, `Makefile`, `justfile`, `Cargo.toml`, `package.json`, `.gitignore`, `.editorconfig`, `.env`, `.ini`, `.cfg`, `.conf`, `.log` |

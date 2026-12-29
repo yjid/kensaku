@@ -5,6 +5,11 @@ versioning: [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **PowerShell, Batch, Scala, and Dart files are searchable.** `.ps1`, `.bat`,
+  `.scala`, and `.dart` files are now indexed, so their contents appear in search
+  results with snippets.
+
 ## [1.0.21] — 2026-12-27
 
 ### Added
