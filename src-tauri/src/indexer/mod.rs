@@ -144,7 +144,7 @@ struct ExtractedWork {
 /// until it changes. Timeouts and slot saturation are usually persistent for
 /// a given file (a huge scan, a locked network file), so an unbounded retry
 /// just repeats the same cost on every launch.
-const MAX_EXTRACTION_ATTEMPTS: u32 = 3;
+pub(crate) const MAX_EXTRACTION_ATTEMPTS: u32 = 3;
 
 fn fnv_hash(data: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -1476,13 +1476,18 @@ impl IndexerManager {
                 );
             }
 
-            // Commit the SQLite transaction (batched writes)
-            if let Some(db) = metadata.read().db() {
-                let _ = db.commit_transaction();
-                // Keep the WAL from growing across crawls. PASSIVE never
-                // blocks readers/writers, so this is safe on the crawl thread.
-                db.checkpoint_passive();
-            }
+            // Commit the SQLite transaction (batched writes). If COMMIT fails,
+            // retry briefly and roll back any still-open transaction so later
+            // transactions (such as `discard_stale_units`) do not fail with
+            // `cannot start a transaction within a transaction`. On rollback,
+            // reload the live stores from committed SQLite rows so subsequent
+            // unchanged scans do not skip files whose DB writes were undone.
+            let final_commit_ok = Self::commit_or_reconcile_crawl(
+                &metadata,
+                &unit_store,
+                3,
+                Duration::from_millis(100),
+            );
 
             // A configured root that cannot be read (unplugged external drive,
             // unmounted network share) is not "everything was deleted": keep
@@ -1535,10 +1540,10 @@ impl IndexerManager {
             };
 
             // Drop metadata entries for files that no longer exist on disk.
-            // A cancelled crawl did not see every file, so "not seen" does not
-            // mean "deleted": skip the sweep and let the next crawl decide.
+            // A cancelled or rolled-back crawl did not persist a complete view,
+            // so skip the sweep and let the next crawl decide.
             let crawl_cancelled = cancel_requested.load(Ordering::SeqCst);
-            let stale: Vec<(u64, PathBuf)> = if crawl_cancelled {
+            let stale: Vec<(u64, PathBuf)> = if crawl_cancelled || !final_commit_ok {
                 Vec::new()
             } else {
                 let store = metadata.read();
@@ -1669,7 +1674,7 @@ impl IndexerManager {
                 if marks_first_scan_done(
                     cfg.is_setup_complete,
                     cfg.first_scan_done,
-                    cancel_requested.load(Ordering::SeqCst),
+                    cancel_requested.load(Ordering::SeqCst) || !final_commit_ok,
                 ) {
                     cfg.first_scan_done = true;
                     let _ = cfg.save();
@@ -1681,7 +1686,15 @@ impl IndexerManager {
                 st.is_indexing = false;
                 st.paused = false;
                 st.phase = "idle".to_string();
-                st.files_indexed = files_count;
+                st.files_indexed = if final_commit_ok {
+                    files_count
+                } else {
+                    metadata.read().len()
+                };
+                if !final_commit_ok {
+                    st.units_indexed = unit_store.read().len();
+                    st.semantic_ready = st.units_indexed > 0;
+                }
                 st.content_indexed = content_count;
                 st.current_status = format!("Ready ({} files indexed)", files_count);
                 Self::emit_status(&app_handle, &st);
@@ -2336,6 +2349,102 @@ impl IndexerManager {
         marked
     }
 
+    /// Commits the crawl's open SQLite transaction, retrying briefly while
+    /// SQLite keeps it open (e.g. `SQLITE_BUSY`), and rolling it back if it
+    /// still cannot commit.
+    ///
+    /// A failed `COMMIT` in SQLite can leave the transaction open on the
+    /// shared connection, which blocks later transactions (such as
+    /// `discard_stale_units`) with `cannot start a transaction within a
+    /// transaction`.
+    fn finish_crawl_transaction(
+        db: &metadata_db::MetadataDb,
+        max_attempts: usize,
+        retry_delay: Duration,
+    ) -> Result<(), String> {
+        if !db.in_transaction() {
+            return Ok(());
+        }
+        let attempts = max_attempts.max(1);
+        let mut last_err = String::new();
+        for attempt in 0..attempts {
+            match db.commit_transaction() {
+                Ok(()) => {
+                    // Keep the WAL from growing across crawls. PASSIVE never
+                    // blocks readers/writers, so this is safe on the crawl thread.
+                    db.checkpoint_passive();
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = e;
+                    // If SQLite already rolled the transaction back, retrying
+                    // COMMIT would only report "no transaction is active".
+                    if !db.in_transaction() {
+                        break;
+                    }
+                    if attempt + 1 < attempts && !retry_delay.is_zero() {
+                        thread::sleep(retry_delay);
+                    }
+                }
+            }
+        }
+        crate::say_err!("[Kensaku Indexer] final commit failed: {last_err}");
+        if db.in_transaction()
+            && let Err(rb_err) = db.rollback_transaction()
+        {
+            crate::say_err!("[Kensaku Indexer] rollback after failed commit failed: {rb_err}");
+        }
+        Err(last_err)
+    }
+
+    /// Commits the crawl's SQLite transaction and reconciles both live stores
+    /// from committed rows if all commit retries fail.
+    fn commit_or_reconcile_crawl(
+        metadata: &Arc<RwLock<MetadataStore>>,
+        unit_store: &Arc<RwLock<UnitStore>>,
+        max_attempts: usize,
+        retry_delay: Duration,
+    ) -> bool {
+        // Clone the DB handle in its own statement so the `metadata` read
+        // guard is dropped before rollback recovery takes `metadata.write()`.
+        let db = metadata.read().db();
+        let Some(db) = db else {
+            return true;
+        };
+        match Self::finish_crawl_transaction(&db, max_attempts, retry_delay) {
+            Ok(()) => true,
+            Err(_) => {
+                Self::reconcile_live_stores_after_rollback(metadata, unit_store, &db);
+                false
+            }
+        }
+    }
+
+    /// Restores the in-memory `MetadataStore` and `UnitStore` from committed
+    /// SQLite rows after a failed final crawl commit is rolled back.
+    ///
+    /// Without this, rolled-back files remain in the live arena with their new
+    /// size/mtime (and rolled-back vectors remain in `UnitStore`), so a later
+    /// scan over unchanged files would skip them and leave SQLite missing rows
+    /// until restart.
+    fn reconcile_live_stores_after_rollback(
+        metadata: &Arc<RwLock<MetadataStore>>,
+        unit_store: &Arc<RwLock<UnitStore>>,
+        db: &metadata_db::MetadataDb,
+    ) {
+        metadata.write().load_from_db();
+        let dim = unit_store.read().dim;
+        let mut restored = UnitStore::new(dim);
+        match db.load_units_into(&mut restored) {
+            Ok(_) => *unit_store.write() = restored,
+            Err(e) => {
+                crate::say_err!(
+                    "[Kensaku Indexer] could not reload semantic units after rollback: {e}"
+                );
+            }
+        }
+    }
+
     fn discard_stale_units(
         db: &metadata_db::MetadataDb,
         unit_store: &RwLock<UnitStore>,
@@ -2360,6 +2469,24 @@ impl IndexerManager {
     /// and that crawl keeps adding vectors from the model it started with.
     pub fn on_semantic_model_changed(self: &Arc<Self>) {
         self.start_indexing_when_idle();
+    }
+
+    /// Reloads the process-wide semantic model from disk and schedules a
+    /// rebuild of vectors produced by the previous model.
+    ///
+    /// Used by `kensaku-daemon` when the GUI finishes downloading the model
+    /// files: the download ran in the GUI process, so the daemon still holds
+    /// its startup registry until told to reload.
+    pub fn reload_semantic_model(self: &Arc<Self>) -> u32 {
+        let changed = ModelRegistry::reload();
+        let model_id = ModelRegistry::global().model_id;
+        if let Some((from, to)) = changed {
+            crate::say_err!(
+                "[Kensaku] Semantic model is now {to} (was {from}); scheduling rebuild"
+            );
+        }
+        self.on_semantic_model_changed();
+        model_id
     }
 
     /// Asks the running crawl to stop at its next safe point.
@@ -2798,6 +2925,208 @@ mod tests {
         assert_eq!(queued.iter().map(|n| n.0).collect::<Vec<_>>(), [old]);
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_final_commit_rolls_back_so_stale_units_can_still_be_cleared() {
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-failed-commit-rollback-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let db = metadata_db::MetadataDb::open_in_dir(&dir).unwrap();
+        // Rollback journal mode + short busy timeout lets a second reader
+        // connection deterministically block COMMIT with SQLITE_BUSY while
+        // keeping the writer's transaction open.
+        db.exec_batch_for_test("PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=10;")
+            .unwrap();
+
+        let store = RwLock::new(UnitStore::new(4));
+        let mut file = entry(1, 1, false);
+        file.path = dir.join("old.txt");
+        let old = db.upsert(&file).unwrap();
+        db.insert_unit(old, 0, 1, 1, &[1, 2, 3, 4]).unwrap();
+        db.update_node_indexed_gen(old, 1, None).unwrap();
+        db.load_units_into(&mut store.write()).unwrap();
+
+        // Start a crawl transaction and write a new row (acquires RESERVED lock).
+        db.begin_transaction().unwrap();
+        file.path = dir.join("during-crawl.txt");
+        db.upsert(&file).unwrap();
+        assert!(db.in_transaction());
+
+        // A second connection holds a SHARED lock, forcing COMMIT to fail with
+        // SQLITE_BUSY and leaving the transaction open unless we roll it back.
+        let reader = rusqlite::Connection::open(dir.join("metadata.db")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM nodes;")
+            .unwrap();
+
+        let err = IndexerManager::finish_crawl_transaction(&db, 2, Duration::from_millis(5))
+            .expect_err("COMMIT must fail while another connection holds a SHARED lock");
+        assert!(
+            err.contains("locked") || err.contains("busy"),
+            "unexpected commit error: {err}"
+        );
+        assert!(
+            !db.in_transaction(),
+            "failed final commit must not leave the transaction open"
+        );
+
+        // Once the reader releases its lock, post-crawl semantic cleanup runs
+        // cleanly instead of failing with `cannot start a transaction within a transaction`.
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        IndexerManager::discard_stale_units(&db, &store, 2);
+        assert!(db.load_all_units().unwrap().is_empty());
+        assert!(store.read().is_empty());
+        let queued = db.get_nodes_for_embedding(10).unwrap();
+        assert_eq!(queued.iter().map(|n| n.0).collect::<Vec<_>>(), [old]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_final_commit_lock_retries_and_succeeds() {
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-failed-commit-retry-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let db = metadata_db::MetadataDb::open_in_dir(&dir).unwrap();
+        db.exec_batch_for_test("PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=10;")
+            .unwrap();
+
+        let mut file = entry(1, 1, false);
+        file.path = dir.join("retry-commit.txt");
+        db.begin_transaction().unwrap();
+        let node = db.upsert(&file).unwrap();
+
+        let db_path = dir.join("metadata.db");
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM nodes;")
+            .unwrap();
+
+        // Release the reader lock shortly after the first COMMIT attempt fails.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(35));
+            let _ = reader.execute_batch("COMMIT;");
+        });
+
+        IndexerManager::finish_crawl_transaction(&db, 10, Duration::from_millis(15))
+            .expect("transient lock should succeed on retry");
+        releaser.join().unwrap();
+
+        assert!(!db.in_transaction());
+        assert_eq!(db.get_node_id_by_path(&file.path).unwrap(), Some(node));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_reconciles_live_stores_so_unchanged_scan_reindexes_lost_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-rollback-reconcile-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let db = metadata_db::MetadataDb::open_in_dir(&dir).unwrap();
+        db.exec_batch_for_test("PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=10;")
+            .unwrap();
+
+        let metadata = Arc::new(RwLock::new(MetadataStore::with_db(db)));
+        let db = metadata.read().db().unwrap();
+        let unit_store = Arc::new(RwLock::new(UnitStore::new(4)));
+
+        // Commit one baseline file + vector before the failing crawl.
+        let mut existing_file = entry(10, 100, false);
+        existing_file.path = dir.join("existing.txt");
+        existing_file.name = "existing.txt".to_string();
+        let existing_id = metadata.write().add(existing_file.clone());
+        let existing_unit_id = db
+            .insert_unit(existing_id, 0, 10, 1, &[1, 2, 3, 4])
+            .unwrap();
+        unit_store.write().add_unit(
+            Unit {
+                id: existing_unit_id,
+                node_id: existing_id,
+                byte_start: 0,
+                byte_end: 10,
+                model_id: 1,
+            },
+            &[1, 2, 3, 4],
+        );
+
+        // Crawl transaction adds a new file and its unit to both SQLite and the live stores.
+        db.begin_transaction().unwrap();
+        let mut new_file = entry(20, 200, false);
+        new_file.path = dir.join("new.txt");
+        new_file.name = "new.txt".to_string();
+        let new_id = metadata.write().add(new_file.clone());
+        let new_unit_id = db.insert_unit(new_id, 0, 20, 2, &[5, 6, 7, 8]).unwrap();
+        unit_store.write().add_unit(
+            Unit {
+                id: new_unit_id,
+                node_id: new_id,
+                byte_start: 0,
+                byte_end: 20,
+                model_id: 2,
+            },
+            &[5, 6, 7, 8],
+        );
+        assert!(metadata.read().get(&new_file.path).is_some());
+        assert_eq!(unit_store.read().len(), 2);
+
+        // Force the final commit to fail and roll back through the exact crawl
+        // helper so acquiring `metadata.write()` during recovery cannot
+        // deadlock against a lingering `metadata.read()` guard.
+        let reader = rusqlite::Connection::open(dir.join("metadata.db")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM nodes;")
+            .unwrap();
+        assert!(
+            !IndexerManager::commit_or_reconcile_crawl(
+                &metadata,
+                &unit_store,
+                2,
+                Duration::from_millis(5),
+            ),
+            "COMMIT must fail while another connection holds a SHARED lock"
+        );
+
+        // Rolled-back file and unit must be absent from both live stores so an
+        // unchanged subsequent scan does not skip `new.txt`.
+        assert!(metadata.read().get(&existing_file.path).is_some());
+        assert!(metadata.read().get(&new_file.path).is_none());
+        assert_eq!(unit_store.read().len(), 1);
+        assert_eq!(unit_store.read().get_unit(0).unwrap().node_id, existing_id);
+        let unchanged = metadata
+            .read()
+            .get(&new_file.path)
+            .is_some_and(|stored| is_unchanged(&stored, &new_file));
+        assert!(
+            !unchanged,
+            "unchanged scan after rollback must re-index rolled-back files"
+        );
+
+        // Release the lock and verify a subsequent scan persists `new.txt` cleanly.
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+        db.begin_transaction().unwrap();
+        let persisted_id = metadata.write().add(new_file.clone());
+        IndexerManager::finish_crawl_transaction(&db, 2, Duration::from_millis(5)).unwrap();
+        assert_eq!(
+            db.get_node_id_by_path(&new_file.path).unwrap(),
+            Some(persisted_id)
+        );
+
+        drop(db);
+        drop(metadata);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

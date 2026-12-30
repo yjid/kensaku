@@ -488,6 +488,13 @@ impl DaemonClient {
         request("cancel_setup_scan", serde_json::json!({}))?;
         Ok(())
     }
+
+    /// Tells the daemon to reload the semantic model from disk and rebuild
+    /// vectors produced by the previous model.
+    pub fn reload_semantic_model(&self) -> Result<(), String> {
+        request("reload_semantic_model", serde_json::json!({}))?;
+        Ok(())
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

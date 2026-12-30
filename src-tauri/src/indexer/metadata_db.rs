@@ -31,6 +31,29 @@ impl MetadataDb {
         Ok(())
     }
 
+    pub fn rollback_transaction(&self) -> Result<(), String> {
+        let conn = self.conn.lock();
+        if conn.is_autocommit() {
+            return Ok(());
+        }
+        conn.execute("ROLLBACK", [])
+            .map_err(|e| format!("Failed to rollback transaction: {}", e))?;
+        Ok(())
+    }
+
+    /// True while an explicit SQLite transaction is open on this connection.
+    pub fn in_transaction(&self) -> bool {
+        !self.conn.lock().is_autocommit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_batch_for_test(&self, sql: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .execute_batch(sql)
+            .map_err(|e| e.to_string())
+    }
+
     /// Makes the batch so far durable and starts the next one. A crawl that is
     /// killed mid-way (app closed, crash) otherwise rolls back every row it
     /// wrote, so the next launch sees the whole tree as new and re-reads it.

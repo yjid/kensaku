@@ -189,6 +189,7 @@ impl MetadataStore {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.dir_generation.fetch_add(1, Ordering::SeqCst);
         *self.cached_trie.write() = None;
+        *self.cached_entries.write() = None;
 
         count
     }

@@ -237,8 +237,16 @@ fn allowed_snippet_paths(
 }
 
 fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerManager>) {
-    let buf = BufReader::new(&stream);
     let mut writer = &stream;
+    handle_session(BufReader::new(&stream), &mut writer, token, manager);
+}
+
+fn handle_session<R: BufRead, W: Write>(
+    buf: R,
+    writer: &mut W,
+    token: &str,
+    manager: &Arc<IndexerManager>,
+) {
     for line in buf.lines() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
@@ -429,6 +437,10 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                 }
             }
             "cancel_setup_scan" => manager.cancel_setup_scan().map(|()| json!({"ok": true})),
+            "reload_semantic_model" => {
+                let model_id = manager.reload_semantic_model();
+                Ok(json!({"ok": true, "model_id": model_id}))
+            }
             "search" | "search_full" => {
                 let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
@@ -541,5 +553,168 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
             Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e}}),
         };
         let _ = writeln!(writer, "{}", resp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kensaku_lib::embed::{DEFAULT_MODEL_ID, EMBEDDING_DIM, ModelRegistry, REAL_MODEL_ID};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn write_test_static_model(models_dir: &Path) {
+        fs::create_dir_all(models_dir).unwrap();
+        let vocab_size = 4usize;
+        let mut weights = vec![0.0f32; vocab_size * EMBEDDING_DIM];
+        // Give the real tokens non-zero vectors so embeddings are meaningful.
+        for row in 2..vocab_size {
+            weights[row * EMBEDDING_DIM + row] = 1.0;
+        }
+        let mut raw = Vec::with_capacity(weights.len() * 4);
+        for v in weights {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let header = json!({
+            "embeddings": {
+                "dtype": "F32",
+                "shape": [vocab_size, EMBEDDING_DIM],
+                "data_offsets": [0, raw.len()],
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut safetensors = Vec::with_capacity(8 + header_bytes.len() + raw.len());
+        safetensors.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        safetensors.extend_from_slice(&header_bytes);
+        safetensors.extend_from_slice(&raw);
+        fs::write(models_dir.join("model.safetensors"), safetensors).unwrap();
+
+        let tokenizer = json!({
+            "model": {
+                "vocab": {
+                    "[PAD]": 0,
+                    "[UNK]": 1,
+                    "hello": 2,
+                    "world": 3
+                }
+            }
+        });
+        fs::write(
+            models_dir.join("tokenizer.json"),
+            serde_json::to_vec(&tokenizer).unwrap(),
+        )
+        .unwrap();
+
+        let config = json!({
+            "hidden_size": EMBEDDING_DIM,
+            "normalize": true
+        });
+        fs::write(
+            models_dir.join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        pred()
+    }
+
+    #[test]
+    fn reload_semantic_model_rpc_switches_model_and_rebuilds_outdated_vectors() {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let root = std::env::temp_dir().join(format!("kd-{}-{}", std::process::id(), millis));
+        let data_dir = root.join("data");
+        let watched_dir = root.join("watched");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&watched_dir).unwrap();
+        fs::write(watched_dir.join("doc.txt"), "hello world").unwrap();
+
+        // SAFETY: this binary contains only this single test, so no other
+        // thread is concurrently reading or mutating environment variables.
+        unsafe { std::env::set_var("KENSAKU_DATA_DIR", &data_dir) };
+
+        let cfg = KensakuConfig {
+            is_setup_complete: true,
+            semantic_enabled: true,
+            semantic_model: "static".to_string(),
+            ocr_enabled: false,
+            watched_dirs: vec![watched_dir.clone()],
+            ..Default::default()
+        };
+        cfg.save().unwrap();
+
+        // Start before the model files exist -> daemon uses the fallback model.
+        ModelRegistry::reload();
+        assert_eq!(ModelRegistry::global().model_id, DEFAULT_MODEL_ID);
+
+        let manager = Arc::new(IndexerManager::new(cfg));
+        manager.start_indexing();
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                !manager.is_crawling() && !manager.unit_store.read().is_empty()
+            }),
+            "initial crawl should index units with the fallback model"
+        );
+        {
+            let store = manager.unit_store.read();
+            assert!(
+                store.units.iter().all(|u| u.model_id == DEFAULT_MODEL_ID),
+                "initial units should belong to the fallback model"
+            );
+        }
+
+        // Simulate the GUI downloading the semantic model files into `<data>/models`.
+        write_test_static_model(&data_dir.join("models"));
+
+        // Send the `reload_semantic_model` JSON-RPC request through the daemon handler.
+        let token = "test-daemon-token";
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "reload_semantic_model",
+            "params": {
+                "token": token,
+                "protocol_version": kensaku_lib::daemon::PROTOCOL_VERSION,
+            }
+        });
+        let input = format!("{req}\n");
+        let mut output = Vec::new();
+        handle_session(std::io::Cursor::new(input), &mut output, token, &manager);
+
+        let resp: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(resp["result"]["ok"], json!(true));
+        assert_eq!(resp["result"]["model_id"], json!(REAL_MODEL_ID));
+        assert_eq!(ModelRegistry::global().model_id, REAL_MODEL_ID);
+
+        // Wait for the scheduled crawl + embedding worker to rebuild the stale units.
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                let store = manager.unit_store.read();
+                !store.is_empty() && store.units.iter().all(|u| u.model_id == REAL_MODEL_ID)
+            }),
+            "daemon should discard fallback units and rebuild them with the new model"
+        );
+        let db = manager.metadata.read().db().unwrap();
+        let db_units = db.load_all_units().unwrap();
+        assert!(!db_units.is_empty());
+        assert!(db_units.iter().all(|(u, _)| u.model_id == REAL_MODEL_ID));
+
+        // Clean up background threads before removing the temp directory.
+        if let Some(mut queue) = manager.embedding_queue.lock().take() {
+            queue.stop();
+        }
+        drop(db);
+        drop(manager);
+        let _ = fs::remove_dir_all(&root);
     }
 }

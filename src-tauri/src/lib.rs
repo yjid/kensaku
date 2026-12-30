@@ -461,11 +461,19 @@ pub fn run() {
     // When the semantic model files finish downloading, make the new model
     // active straight away and rebuild vectors that belonged to the previous
     // one. Without this the files sat on disk while search kept using the
-    // hashing fallback until the next launch.
+    // hashing fallback until the next launch. In daemon mode the daemon owns
+    // both the registry used for queries and the writable index, so notify it.
     {
         let manager = Arc::clone(&indexer_manager);
+        let daemon = daemon_client.is_some();
         models::on_semantic_models_ready(move || {
-            manager.on_semantic_model_changed();
+            if daemon {
+                if let Err(e) = crate::daemon::DaemonClient.reload_semantic_model() {
+                    eprintln!("[Kensaku] could not notify the daemon: {e}");
+                }
+            } else {
+                manager.on_semantic_model_changed();
+            }
         });
     }
 
